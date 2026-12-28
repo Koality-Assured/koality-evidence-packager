@@ -11,6 +11,7 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TextIO
 
 from evidence_packager.packaging import (
     DEFAULT_NORMALIZATION,
@@ -19,6 +20,18 @@ from evidence_packager.packaging import (
 )
 
 DEFAULT_MANIFEST = "sha256-manifest.json"
+
+
+def _write_utf8_lf(stream: TextIO, text: str) -> None:
+    """Write UTF-8 text with LF endings, falling back when ``.buffer`` is absent."""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    buffer = getattr(stream, "buffer", None)
+    if buffer is not None:
+        buffer.write(normalized.encode("utf-8"))
+        buffer.flush()
+    else:
+        stream.write(normalized)
+        stream.flush()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -69,9 +82,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 hash_normalization=args.normalization,
                 manifest_path=args.manifest,
             )
-            print(
+            _write_utf8_lf(
+                sys.stdout,
                 f"Wrote {len(manifest['files'])} SHA-256 digests "
-                f"(normalization={manifest['hash_normalization']!r}) to {args.manifest}."
+                f"(normalization={manifest['hash_normalization']!r}) to {args.manifest}.\n",
             )
             return 0
 
@@ -79,13 +93,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("Positional file paths are only valid with --write")
 
         result = verify_manifest(args.root, args.manifest)
-        print(
+        _write_utf8_lf(
+            sys.stdout,
             f"Verified {result.verified} files in {result.manifest_path.name} "
-            f"(normalization={result.hash_normalization!r})."
+            f"(normalization={result.hash_normalization!r}).\n",
         )
         return 0
     except (OSError, UnicodeError, ValueError) as exc:
-        print(f"SHA-256 manifest error: {exc}", file=sys.stderr)
+        _write_utf8_lf(sys.stderr, f"SHA-256 manifest error: {exc}\n")
         return 1
 
 

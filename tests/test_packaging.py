@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -144,6 +146,28 @@ class TestGenerateAndVerify:
                 manifest_path="sha256-manifest.json",
             )
 
+    def test_generate_rejects_directory_manifest_output_path(
+        self, tmp_path: Path
+    ) -> None:
+        _write_bytes(tmp_path / "a.txt", b"a")
+        out_dir = tmp_path / "out_dir"
+        out_dir.mkdir()
+        with pytest.raises(ManifestError, match="is a directory"):
+            generate_manifest(tmp_path, ["a.txt"], manifest_path=out_dir)
+
+    def test_generate_rejects_case_colliding_inputs(self, tmp_path: Path) -> None:
+        _write_bytes(tmp_path / "a.txt", b"a")
+        with pytest.raises(CaseMismatchError, match="Case-colliding path"):
+            generate_manifest(tmp_path, ["a.txt", "A.txt"])
+
+    def test_generate_rejects_backslash_in_posix_path_object(
+        self, tmp_path: Path
+    ) -> None:
+        if os.sep == "\\":
+            pytest.skip("WindowsPath collapses '/' and '\\' on construction")
+        with pytest.raises(PathEscapeError, match="Backslash"):
+            generate_manifest(tmp_path, [Path(r"sub\a.txt")])
+
 
 class TestMalformedManifests:
     def _write_manifest(self, root: Path, content: str | bytes) -> Path:
@@ -177,6 +201,35 @@ class TestMalformedManifests:
             f'{{"hash_algorithm": "SHA-256", "hash_normalization": "none", "bad": {constant}, "files": []}}',
         )
         with pytest.raises(ManifestError, match="Non-RFC-8259 JSON constant"):
+            verify_manifest(tmp_path, "sha256-manifest.json")
+
+    @pytest.mark.parametrize("huge_float", ["1e999", "-1e999"])
+    def test_non_finite_float_overflow_rejected(
+        self, tmp_path: Path, huge_float: str
+    ) -> None:
+        self._write_manifest(
+            tmp_path,
+            f'{{"hash_algorithm": "SHA-256", "hash_normalization": "none", "bad": {huge_float}, "files": []}}',
+        )
+        with pytest.raises(ManifestError, match="Non-finite JSON number"):
+            verify_manifest(tmp_path, "sha256-manifest.json")
+
+    def test_lone_surrogate_rejected(self, tmp_path: Path) -> None:
+        self._write_manifest(
+            tmp_path,
+            '{"hash_algorithm": "SHA-256", "hash_normalization": "none", '
+            '"note": "\\uD800", "files": []}',
+        )
+        with pytest.raises(ManifestError, match="Lone UTF-16 surrogate"):
+            verify_manifest(tmp_path, "sha256-manifest.json")
+
+    def test_oversized_integer_value_error_wrapped(self, tmp_path: Path) -> None:
+        huge_int = "9" * 5000
+        self._write_manifest(
+            tmp_path,
+            f'{{"hash_algorithm": "SHA-256", "hash_normalization": "none", "bad": {huge_int}, "files": []}}',
+        )
+        with pytest.raises(ManifestError, match="Malformed manifest JSON"):
             verify_manifest(tmp_path, "sha256-manifest.json")
 
     def test_duplicate_json_keys_rejected(self, tmp_path: Path) -> None:
@@ -368,6 +421,23 @@ class TestIntegrityAndSecurity:
         with pytest.raises(ManifestError, match="Duplicate manifest path entry"):
             verify_manifest(tmp_path, "sha256-manifest.json")
 
+    def test_case_colliding_manifest_entries_rejected(self, tmp_path: Path) -> None:
+        _write_bytes(tmp_path / "a.txt", b"hello")
+        digest = _sha256(b"hello")
+        payload = {
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "files": [
+                {"path": "a.txt", "sha256": digest},
+                {"path": "A.txt", "sha256": digest},
+            ],
+        }
+        (tmp_path / "sha256-manifest.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        with pytest.raises(CaseMismatchError, match="Case-colliding manifest path"):
+            verify_manifest(tmp_path, "sha256-manifest.json")
+
     @pytest.mark.parametrize(
         "escape_path",
         [
@@ -389,6 +459,23 @@ class TestIntegrityAndSecurity:
             "C:\\Windows\\win.ini",
             "C:secret.txt",
             "a\x00b.txt",
+            "file.txt::$DATA",
+            "file.txt:stream",
+            "sub/a:b.txt",
+            "readme.txt.",
+            "readme.txt ",
+            "sub./a.txt",
+            "sub /a.txt",
+            "NUL",
+            "nul.txt",
+            "CON",
+            "prn.json",
+            "AUX",
+            "COM1",
+            "com9.log",
+            "LPT1",
+            "lpt9.tar.gz",
+            "sub/NUL .txt",
         ],
     )
     def test_path_escape_vectors_rejected(
@@ -403,6 +490,59 @@ class TestIntegrityAndSecurity:
             json.dumps(payload), encoding="utf-8"
         )
         with pytest.raises(PathEscapeError):
+            verify_manifest(tmp_path, "sha256-manifest.json")
+
+    def test_non_canonical_alias_rejected_simulated_short_name(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Simulate an 8.3 short name that exists on disk but is absent from listdir."""
+        _write_bytes(tmp_path / "verylongfilename.txt", b"data")
+        digest = _sha256(b"data")
+        payload = {
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "files": [{"path": "VERYLO~1.TXT", "sha256": digest}],
+        }
+        (tmp_path / "sha256-manifest.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+
+        orig_exists = Path.exists
+
+        def _fake_exists(self: Path) -> bool:
+            if self.name == "VERYLO~1.TXT":
+                return True
+            return orig_exists(self)
+
+        monkeypatch.setattr(Path, "exists", _fake_exists)
+        with pytest.raises(PathEscapeError, match="Non-canonical path alias"):
+            verify_manifest(tmp_path, "sha256-manifest.json")
+
+    def test_real_windows_83_short_name_rejected_if_present(
+        self, tmp_path: Path
+    ) -> None:
+        if os.name != "nt":
+            pytest.skip("Windows 8.3 short names only apply on NTFS/Windows")
+        import ctypes
+
+        target = _write_bytes(tmp_path / "verylongfilename_alias_test.txt", b"data")
+        buf = ctypes.create_unicode_buffer(1024)
+        length = ctypes.windll.kernel32.GetShortPathNameW(str(target), buf, len(buf))
+        if length == 0:
+            pytest.skip("8.3 short name lookup unavailable")
+        short_name = Path(buf.value).name
+        if short_name == target.name:
+            pytest.skip("8.3 short name generation is disabled on this volume")
+
+        payload = {
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "files": [{"path": short_name, "sha256": _sha256(b"data")}],
+        }
+        (tmp_path / "sha256-manifest.json").write_text(
+            json.dumps(payload), encoding="utf-8"
+        )
+        with pytest.raises(PathEscapeError, match="Non-canonical path alias"):
             verify_manifest(tmp_path, "sha256-manifest.json")
 
     def test_case_only_mismatch_rejected_leaf_and_parent(self, tmp_path: Path) -> None:
@@ -487,3 +627,62 @@ class TestCLI:
         )
         assert proc.returncode == 0
         assert "koality-evidence-packager" in proc.stdout
+
+    def test_cli_unicode_manifest_under_cp1252_and_lf_only(
+        self, tmp_path: Path
+    ) -> None:
+        _write_bytes(tmp_path / "a.txt", b"alpha")
+        manifest_name = "mf_\u65e5\u672c.json"
+        env = dict(os.environ)
+        env["PYTHONIOENCODING"] = "cp1252"
+
+        write_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "evidence_packager",
+                "--root",
+                str(tmp_path),
+                "--manifest",
+                manifest_name,
+                "--write",
+                "a.txt",
+            ],
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        assert write_proc.returncode == 0
+        assert b"\r" not in write_proc.stdout
+        assert manifest_name in write_proc.stdout.decode("utf-8")
+
+        verify_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "evidence_packager",
+                "--root",
+                str(tmp_path),
+                "--manifest",
+                manifest_name,
+            ],
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        assert verify_proc.returncode == 0
+        assert b"\r" not in verify_proc.stdout
+        assert manifest_name in verify_proc.stdout.decode("utf-8")
+
+    def test_cli_fallback_when_stdout_has_no_buffer(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _write_bytes(tmp_path / "a.txt", b"alpha")
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        monkeypatch.setattr(sys, "stdout", buf_out)
+        monkeypatch.setattr(sys, "stderr", buf_err)
+
+        assert cli_main(["--root", str(tmp_path), "--write", "a.txt"]) == 0
+        assert buf_out.getvalue().endswith("\n")
+        assert "\r" not in buf_out.getvalue()

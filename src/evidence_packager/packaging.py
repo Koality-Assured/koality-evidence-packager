@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import stat
@@ -34,6 +35,11 @@ MAX_JSON_DEPTH = 64
 
 _HEX_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
 
 
 class ManifestError(ValueError):
@@ -120,6 +126,8 @@ def _validate_relative_path_string(rel: Any, *, label: str = "path") -> list[str
         raise PathEscapeError(f"Absolute {label} is not permitted: {rel!r}")
     if _WINDOWS_DRIVE_RE.match(rel) or PureWindowsPath(rel).drive:
         raise PathEscapeError(f"Windows drive {label} is not permitted: {rel!r}")
+    if ":" in rel:
+        raise PathEscapeError(f"Colon is not permitted in {label}: {rel!r}")
 
     segments = rel.split("/")
     for seg in segments:
@@ -129,6 +137,15 @@ def _validate_relative_path_string(rel: Any, *, label: str = "path") -> list[str
             raise PathEscapeError(
                 f"Relative traversal segment {seg!r} in {label}: {rel!r}"
             )
+        if seg.endswith((".", " ")):
+            raise PathEscapeError(
+                f"Trailing dot or space in {label} segment {seg!r}: {rel!r}"
+            )
+        stem = seg.split(".", 1)[0].rstrip(" ").upper()
+        if stem in _WINDOWS_RESERVED_NAMES:
+            raise PathEscapeError(
+                f"Reserved Windows device name {seg!r} in {label}: {rel!r}"
+            )
     return segments
 
 
@@ -137,10 +154,11 @@ def _coerce_input_path(path: str | Path) -> str:
     if isinstance(path, str):
         return path
     if isinstance(path, Path):
+        raw = str(path)
         if path.is_absolute() or path.drive or path.root:
-            raise PathEscapeError(
-                f"Absolute or drive path is not permitted: {str(path)!r}"
-            )
+            raise PathEscapeError(f"Absolute or drive path is not permitted: {raw!r}")
+        if os.sep != "\\" and "\\" in raw:
+            raise PathEscapeError(f"Backslash is not permitted in path: {raw!r}")
         return path.as_posix()
     raise ManifestError(f"Input path must be str or Path, got {type(path).__name__}")
 
@@ -161,6 +179,10 @@ def _check_segment_case(parent: Path, segment: str, rel: str) -> None:
         raise CaseMismatchError(
             f"Path case mismatch for {rel!r}: on disk {matches[0]!r}, expected {segment!r}"
         )
+
+    candidate = parent / segment
+    if candidate.exists() or candidate.is_symlink():
+        raise PathEscapeError(f"Non-canonical path alias is not permitted for {rel!r}")
 
 
 def _resolve_safe_path(
@@ -242,6 +264,32 @@ def _reject_constant(token: str) -> Any:
     raise ManifestError(f"Non-RFC-8259 JSON constant is not permitted: {token}")
 
 
+def _parse_strict_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ManifestError(f"Non-finite JSON number is not permitted: {token}")
+    return value
+
+
+def _reject_lone_surrogates(value: Any) -> None:
+    """Reject lone UTF-16 surrogates (U+D800..U+DFFF) anywhere in parsed JSON."""
+    stack: list[Any] = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            for ch in current:
+                code = ord(ch)
+                if 0xD800 <= code <= 0xDFFF:
+                    raise ManifestError(
+                        "Lone UTF-16 surrogate is not permitted in JSON manifest"
+                    )
+        elif isinstance(current, list):
+            stack.extend(current)
+        elif isinstance(current, dict):
+            stack.extend(current.keys())
+            stack.extend(current.values())
+
+
 def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
@@ -271,13 +319,19 @@ def _load_strict_json(manifest_path: Path) -> Any:
     _check_json_depth(raw_text, MAX_JSON_DEPTH)
 
     try:
-        return json.loads(
+        parsed = json.loads(
             raw_text,
             parse_constant=_reject_constant,
+            parse_float=_parse_strict_float,
             object_pairs_hook=_reject_duplicate_keys,
         )
-    except (json.JSONDecodeError, RecursionError) as exc:
+    except ManifestError:
+        raise
+    except (json.JSONDecodeError, RecursionError, ValueError) as exc:
         raise ManifestError(f"Malformed manifest JSON: {exc}") from exc
+
+    _reject_lone_surrogates(parsed)
+    return parsed
 
 
 def _resolve_manifest_input_path(
@@ -384,14 +438,23 @@ def generate_manifest(
     out_resolved: Path | None = None
     if manifest_path is not None:
         out_resolved = _resolve_manifest_output_path(root_resolved, manifest_path)
+        if out_resolved.exists() and out_resolved.is_dir():
+            raise ManifestError(f"Manifest output path is a directory: {manifest_path}")
 
     seen_paths: set[str] = set()
+    seen_casefold: dict[str, str] = {}
     entries: list[dict[str, str]] = []
     for raw_item in paths:
         rel = _coerce_input_path(raw_item)
         if rel in seen_paths:
             raise ManifestError(f"Duplicate path in manifest input: {rel!r}")
+        folded = rel.casefold()
+        if folded in seen_casefold:
+            raise CaseMismatchError(
+                f"Case-colliding path in manifest input: {rel!r} collides with {seen_casefold[folded]!r}"
+            )
         seen_paths.add(rel)
+        seen_casefold[folded] = rel
 
         target = _resolve_safe_path(root_resolved, rel, must_exist=True)
         if out_resolved is not None and target == out_resolved:
@@ -449,6 +512,7 @@ def verify_manifest(
         raise ManifestError("Manifest files list is missing or empty")
 
     seen_paths: set[str] = set()
+    seen_casefold: dict[str, str] = {}
     verified_files: list[str] = []
 
     for item in entries:
@@ -459,7 +523,13 @@ def verify_manifest(
             raise ManifestError("Manifest entry missing string 'path'")
         if rel in seen_paths:
             raise ManifestError(f"Duplicate manifest path entry: {rel!r}")
+        folded = rel.casefold()
+        if folded in seen_casefold:
+            raise CaseMismatchError(
+                f"Case-colliding manifest path entry: {rel!r} collides with {seen_casefold[folded]!r}"
+            )
         seen_paths.add(rel)
+        seen_casefold[folded] = rel
 
         expected = item.get("sha256")
         candidate = _resolve_safe_path(root_resolved, rel, must_exist=True)
