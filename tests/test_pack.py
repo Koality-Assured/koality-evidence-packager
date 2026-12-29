@@ -164,6 +164,7 @@ class TestWalkBundleFiles:
         class _FakeStat:
             st_mode = stat.S_IFIFO | 0o644
             st_file_attributes = 0
+            st_reparse_tag = 0
 
         def _fake_lstat(path: Path | str, *args: object, **kwargs: object):
             if Path(path).name == "fifo_like":
