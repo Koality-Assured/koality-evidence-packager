@@ -1,8 +1,9 @@
-"""Core SHA-256 manifest generation and verification library (Slice 0).
+"""Core SHA-256 manifest generation and verification library (Slices 0-1).
 
 Hardened extraction of the per-paper ``verify_sha256_manifest.py`` pattern from
-``Koality-Assured/koality-whitepapers``. Performs zero network calls and zero
-LLM calls.
+``Koality-Assured/koality-whitepapers``, extended with schema v1
+(``manifest_version: 1``, per-entry ``size``, canonical lexicographic ordering,
+and strict key rejection). Performs zero network calls and zero LLM calls.
 """
 
 from __future__ import annotations
@@ -20,6 +21,10 @@ from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 HASH_ALGORITHM_SHA256 = "SHA-256"
+MANIFEST_SCHEMA_VERSION_V0 = 0
+MANIFEST_SCHEMA_VERSION_V1 = 1
+DEFAULT_MANIFEST_FILENAME = "evidence-manifest.json"
+LEGACY_MANIFEST_FILENAME = "sha256-manifest.json"
 NORMALIZATION_RAW = "none"
 NORMALIZATION_RAW_ALIAS = "raw"
 NORMALIZATION_CRLF_TO_LF = "CRLF and CR line endings normalized to LF before hashing"
@@ -32,6 +37,15 @@ SUPPORTED_NORMALIZATIONS: frozenset[str] = frozenset(
     }
 )
 MAX_JSON_DEPTH = 64
+
+_V0_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {"hash_algorithm", "hash_normalization", "files"}
+)
+_V0_ENTRY_KEYS: frozenset[str] = frozenset({"path", "sha256"})
+_V1_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {"manifest_version", "hash_algorithm", "hash_normalization", "files"}
+)
+_V1_ENTRY_KEYS: frozenset[str] = frozenset({"path", "sha256", "size"})
 
 _HEX_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -63,6 +77,7 @@ class VerificationResult:
     hash_algorithm: str
     hash_normalization: str
     files: tuple[str, ...]
+    manifest_version: int = MANIFEST_SCHEMA_VERSION_V0
 
 
 def normalized_bytes(
@@ -98,6 +113,39 @@ def _validate_normalization(normalization: Any) -> str:
             f"Unsupported hash_normalization in manifest: {normalization!r}"
         )
     return normalization
+
+
+def _validate_schema_version_for_generate(manifest_version: Any) -> int:
+    if type(manifest_version) is not int or manifest_version not in (
+        MANIFEST_SCHEMA_VERSION_V0,
+        MANIFEST_SCHEMA_VERSION_V1,
+    ):
+        raise ManifestError(
+            f"Unsupported manifest_version for generation: {manifest_version!r}"
+        )
+    return manifest_version
+
+
+def _check_exact_keys(
+    obj: dict[str, Any], expected: frozenset[str], *, context: str
+) -> None:
+    keys = set(obj.keys())
+    extra = sorted(keys - expected)
+    if extra:
+        formatted = ", ".join(repr(key) for key in extra)
+        raise ManifestError(f"Unexpected key(s) in {context}: {formatted}")
+    missing = sorted(expected - keys)
+    if missing:
+        formatted = ", ".join(repr(key) for key in missing)
+        raise ManifestError(f"Missing required key(s) in {context}: {formatted}")
+
+
+def _validate_size(size: Any, rel: str) -> int:
+    if type(size) is not int or size < 0:
+        raise ManifestError(
+            f"Invalid byte size for {rel}: expected non-negative integer, got {size!r}"
+        )
+    return size
 
 
 def _validate_root(root: str | Path) -> Path:
@@ -416,19 +464,29 @@ def generate_manifest(
     paths: Sequence[str | Path],
     hash_normalization: str = DEFAULT_NORMALIZATION,
     manifest_path: str | Path | None = None,
+    manifest_version: int = MANIFEST_SCHEMA_VERSION_V0,
 ) -> dict[str, Any]:
     """Generate a SHA-256 manifest dict for explicit relative ``paths`` under ``root``.
 
-    Preserves the caller-supplied ordering of ``paths`` for byte-compatibility
-    with existing ``koality-whitepapers`` manifests. Rejects duplicate entries,
-    path escapes, symlink escapes, and case-only mismatches on disk.
+    With ``manifest_version=0`` (default for Slice 0 library compatibility),
+    preserves caller-supplied ordering of ``paths`` and emits
+    ``{hash_algorithm, hash_normalization, files: [{path, sha256}]}``.
 
-    If ``manifest_path`` is provided, the serialized manifest (2-space indent,
-    LF line endings, trailing newline) is written to that path.
+    With ``manifest_version=1`` (see also :func:`generate_manifest_v1`), emits
+    schema v1 ``{manifest_version: 1, hash_algorithm, hash_normalization,
+    files: [{path, sha256, size}]}`` with entries sorted lexicographically by
+    normalized POSIX relative path. ``size`` is the byte length of the hashed
+    (post-normalization) byte sequence.
+
+    Rejects duplicate entries, path escapes, symlink escapes, and case-only
+    mismatches on disk. If ``manifest_path`` is provided, the serialized
+    manifest (2-space indent, LF line endings, trailing newline) is written to
+    that path.
     """
     if isinstance(paths, (str, bytes)):
         raise TypeError("paths must be a sequence of relative paths, not str or bytes")
 
+    schema_version = _validate_schema_version_for_generate(manifest_version)
     root_resolved = _validate_root(root)
     normalization = _validate_normalization(hash_normalization)
 
@@ -443,7 +501,7 @@ def generate_manifest(
 
     seen_paths: set[str] = set()
     seen_casefold: dict[str, str] = {}
-    entries: list[dict[str, str]] = []
+    entries: list[dict[str, Any]] = []
     for raw_item in paths:
         rel = _coerce_input_path(raw_item)
         if rel in seen_paths:
@@ -464,16 +522,33 @@ def generate_manifest(
         if not stat.S_ISREG(st.st_mode):
             raise ManifestError(f"Tracked artifact is not a regular file: {rel!r}")
 
-        digest = hashlib.sha256(
-            normalized_bytes(target.read_bytes(), normalization)
-        ).hexdigest()
-        entries.append({"path": rel, "sha256": digest})
+        payload_bytes = normalized_bytes(target.read_bytes(), normalization)
+        digest = hashlib.sha256(payload_bytes).hexdigest()
+        if schema_version == MANIFEST_SCHEMA_VERSION_V1:
+            entries.append(
+                {
+                    "path": rel,
+                    "sha256": digest,
+                    "size": len(payload_bytes),
+                }
+            )
+        else:
+            entries.append({"path": rel, "sha256": digest})
 
-    payload: dict[str, Any] = {
-        "hash_algorithm": HASH_ALGORITHM_SHA256,
-        "hash_normalization": normalization,
-        "files": entries,
-    }
+    if schema_version == MANIFEST_SCHEMA_VERSION_V1:
+        entries.sort(key=lambda item: item["path"])
+        payload: dict[str, Any] = {
+            "manifest_version": MANIFEST_SCHEMA_VERSION_V1,
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": normalization,
+            "files": entries,
+        }
+    else:
+        payload = {
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": normalization,
+            "files": entries,
+        }
 
     if out_resolved is not None:
         out_resolved.parent.mkdir(parents=True, exist_ok=True)
@@ -484,11 +559,32 @@ def generate_manifest(
     return payload
 
 
+def generate_manifest_v1(
+    root: str | Path,
+    paths: Sequence[str | Path],
+    hash_normalization: str = DEFAULT_NORMALIZATION,
+    manifest_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Generate a canonical schema v1 SHA-256 manifest for ``paths`` under ``root``."""
+    return generate_manifest(
+        root,
+        paths,
+        hash_normalization=hash_normalization,
+        manifest_path=manifest_path,
+        manifest_version=MANIFEST_SCHEMA_VERSION_V1,
+    )
+
+
 def verify_manifest(
     root: str | Path,
     manifest_path: str | Path,
 ) -> VerificationResult:
     """Verify every file entry in ``manifest_path`` against files under ``root``.
+
+    Supports schema v1 manifests (``manifest_version: 1`` with per-entry
+    ``size``) and Slice 0 legacy list-shaped manifests (no ``manifest_version``,
+    no ``size``) via explicit compatibility detection. Refuses unknown
+    ``manifest_version`` values and unexpected extra keys.
 
     Raises :class:`ManifestError` (a subclass of ``ValueError``) or one of its
     subclasses (:class:`PathEscapeError`, :class:`CaseMismatchError`) on any
@@ -500,6 +596,20 @@ def verify_manifest(
     manifest = _load_strict_json(manifest_resolved)
     if not isinstance(manifest, dict):
         raise ManifestError("Manifest root must be a JSON object")
+
+    if "manifest_version" in manifest:
+        raw_version = manifest["manifest_version"]
+        if type(raw_version) is not int or raw_version != MANIFEST_SCHEMA_VERSION_V1:
+            raise ManifestError(
+                f"Unsupported manifest_version in manifest: {raw_version!r}"
+            )
+        schema_version = MANIFEST_SCHEMA_VERSION_V1
+        _check_exact_keys(manifest, _V1_TOP_LEVEL_KEYS, context="manifest")
+        expected_entry_keys = _V1_ENTRY_KEYS
+    else:
+        schema_version = MANIFEST_SCHEMA_VERSION_V0
+        _check_exact_keys(manifest, _V0_TOP_LEVEL_KEYS, context="manifest")
+        expected_entry_keys = _V0_ENTRY_KEYS
 
     algorithm = manifest.get("hash_algorithm")
     if not isinstance(algorithm, str) or algorithm != HASH_ALGORITHM_SHA256:
@@ -518,6 +628,7 @@ def verify_manifest(
     for item in entries:
         if not isinstance(item, dict):
             raise ManifestError("Manifest entry must be a JSON object")
+        _check_exact_keys(item, expected_entry_keys, context="manifest entry")
         rel = item.get("path")
         if not isinstance(rel, str):
             raise ManifestError("Manifest entry missing string 'path'")
@@ -532,6 +643,11 @@ def verify_manifest(
         seen_casefold[folded] = rel
 
         expected = item.get("sha256")
+        expected_size: int | None = None
+        if schema_version == MANIFEST_SCHEMA_VERSION_V1:
+            _validate_relative_path_string(rel)
+            expected_size = _validate_size(item["size"], rel)
+
         candidate = _resolve_safe_path(root_resolved, rel, must_exist=True)
         if candidate == manifest_resolved:
             raise PathEscapeError(f"Manifest path references manifest itself: {rel!r}")
@@ -543,9 +659,15 @@ def verify_manifest(
         if not isinstance(expected, str) or not _HEX_SHA256_RE.fullmatch(expected):
             raise ManifestError(f"Invalid SHA-256 hex digest for {rel}")
 
-        actual = hashlib.sha256(
-            normalized_bytes(candidate.read_bytes(), normalization)
-        ).hexdigest()
+        payload_bytes = normalized_bytes(candidate.read_bytes(), normalization)
+        if expected_size is not None:
+            actual_size = len(payload_bytes)
+            if actual_size != expected_size:
+                raise ManifestError(
+                    f"Size mismatch for {rel}: expected {expected_size}, got {actual_size}"
+                )
+
+        actual = hashlib.sha256(payload_bytes).hexdigest()
         if not hmac.compare_digest(actual, expected):
             raise ManifestError(
                 f"SHA-256 mismatch for {rel}: expected {expected}, got {actual}"
@@ -558,4 +680,5 @@ def verify_manifest(
         hash_algorithm=algorithm,
         hash_normalization=normalization,
         files=tuple(verified_files),
+        manifest_version=schema_version,
     )

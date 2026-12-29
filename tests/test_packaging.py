@@ -1,4 +1,4 @@
-"""Unit tests for Slice 0 manifest generation and verification (synthetic only)."""
+"""Unit tests for Slice 0 and Slice 1 manifest generation and verification (synthetic only)."""
 
 from __future__ import annotations
 
@@ -13,7 +13,11 @@ from pathlib import Path
 import pytest
 
 from evidence_packager import (
+    DEFAULT_MANIFEST_FILENAME,
     HASH_ALGORITHM_SHA256,
+    LEGACY_MANIFEST_FILENAME,
+    MANIFEST_SCHEMA_VERSION_V0,
+    MANIFEST_SCHEMA_VERSION_V1,
     MAX_JSON_DEPTH,
     NORMALIZATION_CRLF_TO_LF,
     NORMALIZATION_RAW,
@@ -22,6 +26,7 @@ from evidence_packager import (
     ManifestError,
     PathEscapeError,
     generate_manifest,
+    generate_manifest_v1,
     normalized_bytes,
     serialize_manifest,
     verify_manifest,
@@ -605,6 +610,11 @@ class TestCLI:
 
         rc = cli_main(["--root", str(tmp_path)])
         assert rc == 1
+        assert "Size mismatch" in capsys.readouterr().err
+
+        target.write_bytes(b"ALPHA")
+        rc = cli_main(["--root", str(tmp_path)])
+        assert rc == 1
         assert "SHA-256 mismatch" in capsys.readouterr().err
 
         rc = cli_main(["--root", str(tmp_path), "--manifest", "nope.json"])
@@ -686,3 +696,288 @@ class TestCLI:
         assert cli_main(["--root", str(tmp_path), "--write", "a.txt"]) == 0
         assert buf_out.getvalue().endswith("\n")
         assert "\r" not in buf_out.getvalue()
+
+
+GOLDEN_V1_PATH = Path(__file__).parent / "golden" / "evidence_manifest_v1.json"
+
+
+class TestSchemaV1:
+    def test_golden_manifest_v1_byte_exact_conformance(self, tmp_path: Path) -> None:
+        bundle = tmp_path / "bundle"
+        _write_bytes(bundle / "z.json", b'{"ok": true}\n')
+        _write_bytes(bundle / "notes.txt", b"hello world\n")
+        _write_bytes(bundle / "empty.txt", b"")
+        _write_bytes(bundle / "a" / "nested.bin", b"\x00\x01\x02\x03")
+
+        manifest_file = bundle / DEFAULT_MANIFEST_FILENAME
+        # Supply paths in deliberately unsorted order; schema v1 must sort lexicographically.
+        manifest = generate_manifest_v1(
+            bundle,
+            ["z.json", "notes.txt", "empty.txt", "a/nested.bin"],
+            manifest_path=manifest_file,
+        )
+
+        expected_bytes = GOLDEN_V1_PATH.read_bytes()
+        assert b"\r" not in expected_bytes
+        assert expected_bytes.endswith(b"\n")
+        assert manifest_file.read_bytes() == expected_bytes
+        assert serialize_manifest(manifest).encode("utf-8") == expected_bytes
+
+        # Confirm fixed key order at top level and inside every entry.
+        assert list(manifest.keys()) == [
+            "manifest_version",
+            "hash_algorithm",
+            "hash_normalization",
+            "files",
+        ]
+        for entry in manifest["files"]:
+            assert list(entry.keys()) == ["path", "sha256", "size"]
+
+        result = verify_manifest(bundle, DEFAULT_MANIFEST_FILENAME)
+        assert result.manifest_version == MANIFEST_SCHEMA_VERSION_V1
+        assert result.verified == 4
+        assert result.files == ("a/nested.bin", "empty.txt", "notes.txt", "z.json")
+
+    def test_size_semantics_under_raw_and_crlf_normalization(
+        self, tmp_path: Path
+    ) -> None:
+        raw_content = b"line1\r\nline2\rline3\n"
+        _write_bytes(tmp_path / "eol.txt", raw_content)
+
+        raw_manifest = generate_manifest_v1(tmp_path, ["eol.txt"])
+        assert raw_manifest["files"][0]["size"] == len(raw_content)
+        assert raw_manifest["files"][0]["sha256"] == _sha256(raw_content)
+
+        norm_content = b"line1\nline2\nline3\n"
+        norm_manifest = generate_manifest_v1(
+            tmp_path,
+            ["eol.txt"],
+            hash_normalization=NORMALIZATION_CRLF_TO_LF,
+            manifest_path=DEFAULT_MANIFEST_FILENAME,
+        )
+        assert norm_manifest["files"][0]["size"] == len(norm_content)
+        assert norm_manifest["files"][0]["sha256"] == _sha256(norm_content)
+
+        result = verify_manifest(tmp_path, DEFAULT_MANIFEST_FILENAME)
+        assert result.manifest_version == MANIFEST_SCHEMA_VERSION_V1
+        assert result.verified == 1
+
+    @pytest.mark.parametrize(
+        "bad_version",
+        [0, 2, -1, "1", True, False, 1.0, None],
+    )
+    def test_unknown_or_invalid_manifest_version_rejected(
+        self, tmp_path: Path, bad_version: object
+    ) -> None:
+        _write_bytes(tmp_path / "a.txt", b"alpha")
+        payload = {
+            "manifest_version": bad_version,
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "files": [{"path": "a.txt", "sha256": _sha256(b"alpha"), "size": 5}],
+        }
+        (tmp_path / DEFAULT_MANIFEST_FILENAME).write_text(
+            json.dumps(payload), encoding="utf-8", newline="\n"
+        )
+        with pytest.raises(ManifestError, match="Unsupported manifest_version"):
+            verify_manifest(tmp_path, DEFAULT_MANIFEST_FILENAME)
+
+    @pytest.mark.parametrize("bad_version", [2, -1, "1", True, False, 1.0, None])
+    def test_generate_rejects_invalid_manifest_version(
+        self, tmp_path: Path, bad_version: object
+    ) -> None:
+        _write_bytes(tmp_path / "a.txt", b"alpha")
+        with pytest.raises(ManifestError, match="Unsupported manifest_version"):
+            generate_manifest(
+                tmp_path,
+                ["a.txt"],
+                manifest_version=bad_version,  # type: ignore[arg-type]
+            )
+
+    def test_extra_keys_rejected_v1_and_v0(self, tmp_path: Path) -> None:
+        _write_bytes(tmp_path / "a.txt", b"alpha")
+        digest = _sha256(b"alpha")
+
+        v1_extra_top = {
+            "manifest_version": MANIFEST_SCHEMA_VERSION_V1,
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "extra": "nope",
+            "files": [{"path": "a.txt", "sha256": digest, "size": 5}],
+        }
+        (tmp_path / DEFAULT_MANIFEST_FILENAME).write_text(
+            json.dumps(v1_extra_top), encoding="utf-8", newline="\n"
+        )
+        with pytest.raises(ManifestError, match="Unexpected key"):
+            verify_manifest(tmp_path, DEFAULT_MANIFEST_FILENAME)
+
+        v1_extra_entry = {
+            "manifest_version": MANIFEST_SCHEMA_VERSION_V1,
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "files": [{"path": "a.txt", "sha256": digest, "size": 5, "mode": "0644"}],
+        }
+        (tmp_path / DEFAULT_MANIFEST_FILENAME).write_text(
+            json.dumps(v1_extra_entry), encoding="utf-8", newline="\n"
+        )
+        with pytest.raises(ManifestError, match="Unexpected key"):
+            verify_manifest(tmp_path, DEFAULT_MANIFEST_FILENAME)
+
+        v0_extra_top = {
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "unexpected": True,
+            "files": [{"path": "a.txt", "sha256": digest}],
+        }
+        (tmp_path / LEGACY_MANIFEST_FILENAME).write_text(
+            json.dumps(v0_extra_top), encoding="utf-8", newline="\n"
+        )
+        with pytest.raises(ManifestError, match="Unexpected key"):
+            verify_manifest(tmp_path, LEGACY_MANIFEST_FILENAME)
+
+        v0_extra_entry = {
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "files": [{"path": "a.txt", "sha256": digest, "size": 5}],
+        }
+        (tmp_path / LEGACY_MANIFEST_FILENAME).write_text(
+            json.dumps(v0_extra_entry), encoding="utf-8", newline="\n"
+        )
+        with pytest.raises(ManifestError, match="Unexpected key"):
+            verify_manifest(tmp_path, LEGACY_MANIFEST_FILENAME)
+
+    def test_v1_missing_size_rejected(self, tmp_path: Path) -> None:
+        _write_bytes(tmp_path / "a.txt", b"alpha")
+        payload = {
+            "manifest_version": MANIFEST_SCHEMA_VERSION_V1,
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "files": [{"path": "a.txt", "sha256": _sha256(b"alpha")}],
+        }
+        (tmp_path / DEFAULT_MANIFEST_FILENAME).write_text(
+            json.dumps(payload), encoding="utf-8", newline="\n"
+        )
+        with pytest.raises(ManifestError, match="Missing required key"):
+            verify_manifest(tmp_path, DEFAULT_MANIFEST_FILENAME)
+
+    @pytest.mark.parametrize(
+        "bad_size",
+        [-1, -100, True, False, 5.0, "5", None],
+    )
+    def test_v1_invalid_size_values_rejected(
+        self, tmp_path: Path, bad_size: object
+    ) -> None:
+        _write_bytes(tmp_path / "a.txt", b"alpha")
+        payload = {
+            "manifest_version": MANIFEST_SCHEMA_VERSION_V1,
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "files": [{"path": "a.txt", "sha256": _sha256(b"alpha"), "size": bad_size}],
+        }
+        (tmp_path / DEFAULT_MANIFEST_FILENAME).write_text(
+            json.dumps(payload), encoding="utf-8", newline="\n"
+        )
+        with pytest.raises(ManifestError, match="Invalid byte size"):
+            verify_manifest(tmp_path, DEFAULT_MANIFEST_FILENAME)
+
+    def test_v1_size_mismatch_rejected(self, tmp_path: Path) -> None:
+        _write_bytes(tmp_path / "a.txt", b"alpha")
+        payload = {
+            "manifest_version": MANIFEST_SCHEMA_VERSION_V1,
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "files": [{"path": "a.txt", "sha256": _sha256(b"alpha"), "size": 6}],
+        }
+        (tmp_path / DEFAULT_MANIFEST_FILENAME).write_text(
+            json.dumps(payload), encoding="utf-8", newline="\n"
+        )
+        with pytest.raises(ManifestError, match="Size mismatch"):
+            verify_manifest(tmp_path, DEFAULT_MANIFEST_FILENAME)
+
+    def test_v1_path_escape_rejected(self, tmp_path: Path) -> None:
+        payload = {
+            "manifest_version": MANIFEST_SCHEMA_VERSION_V1,
+            "hash_algorithm": HASH_ALGORITHM_SHA256,
+            "hash_normalization": NORMALIZATION_RAW,
+            "files": [{"path": "../secret.txt", "sha256": "0" * 64, "size": 1}],
+        }
+        (tmp_path / DEFAULT_MANIFEST_FILENAME).write_text(
+            json.dumps(payload), encoding="utf-8", newline="\n"
+        )
+        with pytest.raises(PathEscapeError):
+            verify_manifest(tmp_path, DEFAULT_MANIFEST_FILENAME)
+
+    def test_slice0_compat_autodetected_and_verified(self, tmp_path: Path) -> None:
+        _write_bytes(tmp_path / "b.txt", b"beta\r\n")
+        _write_bytes(tmp_path / "a.txt", b"alpha\n")
+
+        manifest = generate_manifest(
+            tmp_path,
+            ["b.txt", "a.txt"],
+            hash_normalization=NORMALIZATION_CRLF_TO_LF,
+            manifest_path=LEGACY_MANIFEST_FILENAME,
+            manifest_version=MANIFEST_SCHEMA_VERSION_V0,
+        )
+        assert "manifest_version" not in manifest
+        assert [item["path"] for item in manifest["files"]] == ["b.txt", "a.txt"]
+        assert "size" not in manifest["files"][0]
+
+        result = verify_manifest(tmp_path, LEGACY_MANIFEST_FILENAME)
+        assert result.manifest_version == MANIFEST_SCHEMA_VERSION_V0
+        assert result.verified == 2
+        assert result.files == ("b.txt", "a.txt")
+
+    def test_cli_schema_version_defaults_and_v0_compat(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        _write_bytes(tmp_path / "b.txt", b"beta")
+        _write_bytes(tmp_path / "a.txt", b"alpha")
+
+        # Default --write produces schema v1 at evidence-manifest.json.
+        assert cli_main(["--root", str(tmp_path), "--write", "b.txt", "a.txt"]) == 0
+        out = capsys.readouterr().out
+        assert "schema=v1" in out
+        assert DEFAULT_MANIFEST_FILENAME in out
+        v1_data = json.loads(
+            (tmp_path / DEFAULT_MANIFEST_FILENAME).read_text(encoding="utf-8")
+        )
+        assert v1_data["manifest_version"] == 1
+        assert [item["path"] for item in v1_data["files"]] == ["a.txt", "b.txt"]
+
+        # Verify defaults to evidence-manifest.json and reports schema=v1.
+        assert cli_main(["--root", str(tmp_path)]) == 0
+        assert "schema=v1" in capsys.readouterr().out
+
+        # --write --schema-version 0 writes legacy manifest at sha256-manifest.json.
+        assert (
+            cli_main(
+                [
+                    "--root",
+                    str(tmp_path),
+                    "--write",
+                    "--schema-version",
+                    "0",
+                    "b.txt",
+                    "a.txt",
+                ]
+            )
+            == 0
+        )
+        out = capsys.readouterr().out
+        assert "schema=v0" in out
+        assert LEGACY_MANIFEST_FILENAME in out
+
+        # Verify auto-detects legacy manifest when passed --manifest.
+        assert (
+            cli_main(["--root", str(tmp_path), "--manifest", LEGACY_MANIFEST_FILENAME])
+            == 0
+        )
+        assert "schema=v0" in capsys.readouterr().out
+
+        # --schema-version without --write is rejected with exit code 1.
+        assert cli_main(["--root", str(tmp_path), "--schema-version", "1"]) == 1
+        assert "only valid with --write" in capsys.readouterr().err
+
+        # Positional paths without --write are rejected with exit code 1.
+        assert cli_main(["--root", str(tmp_path), "a.txt"]) == 1
+        assert "only valid with --write" in capsys.readouterr().err
