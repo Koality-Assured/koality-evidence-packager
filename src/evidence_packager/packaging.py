@@ -621,16 +621,22 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _load_strict_json(manifest_path: Path, *, wrap_io_error: bool = True) -> Any:
-    """Read and parse a strict RFC 8259 JSON manifest."""
-    try:
-        raw_bytes = manifest_path.read_bytes()
-    except OSError as exc:
-        if wrap_io_error:
-            raise ManifestError(
-                f"Unable to read manifest file {manifest_path.name}: {exc}"
-            ) from exc
-        raise
+def _load_strict_json(
+    manifest_path: Path,
+    *,
+    wrap_io_error: bool = True,
+    raw_bytes: bytes | None = None,
+) -> Any:
+    """Read and parse a strict RFC 8259 JSON manifest (or parse supplied ``raw_bytes``)."""
+    if raw_bytes is None:
+        try:
+            raw_bytes = manifest_path.read_bytes()
+        except OSError as exc:
+            if wrap_io_error:
+                raise ManifestError(
+                    f"Unable to read manifest file {manifest_path.name}: {exc}"
+                ) from exc
+            raise
 
     try:
         raw_text = raw_bytes.decode("utf-8")
@@ -665,9 +671,12 @@ def _parse_and_validate_json_manifest(
     *,
     wrap_io_error: bool = True,
     case_collision_error: type[ManifestError] = MalformedManifestError,
+    raw_bytes: bytes | None = None,
 ) -> tuple[int, str, str, list[dict[str, Any]]]:
     """Parse and strictly validate a JSON manifest (v0 or v1) without touching entries."""
-    manifest = _load_strict_json(manifest_resolved, wrap_io_error=wrap_io_error)
+    manifest = _load_strict_json(
+        manifest_resolved, wrap_io_error=wrap_io_error, raw_bytes=raw_bytes
+    )
     if not isinstance(manifest, dict):
         raise MalformedManifestError("Manifest root must be a JSON object")
 
@@ -1073,11 +1082,11 @@ def verify_manifest(
     :class:`CaseMismatchError`, :class:`SignatureError`) on any schema,
     security, signature, or integrity failure.
     """
-    from evidence_packager.signing import verify_manifest_signature
+    from evidence_packager.signing import _verify_manifest_signature_with_bytes
 
     root_resolved = _validate_root(root)
     manifest_resolved = _resolve_manifest_input_path(root_resolved, manifest_path)
-    verify_manifest_signature(
+    _sig_result, verified_manifest_bytes = _verify_manifest_signature_with_bytes(
         root_resolved,
         manifest_path,
         public_key_path=public_key_path,
@@ -1089,6 +1098,7 @@ def verify_manifest(
             manifest_resolved,
             wrap_io_error=True,
             case_collision_error=CaseMismatchError,
+            raw_bytes=verified_manifest_bytes,
         )
     )
 
@@ -1183,8 +1193,8 @@ def verify_bundle_report(
         SIGNATURE_STATUS_VERIFIED,
         SignatureError,
         SignatureMissingError,
+        _verify_manifest_signature_with_bytes,
         default_signature_path,
-        verify_manifest_signature,
     )
 
     if fmt not in SUPPORTED_MANIFEST_FORMATS:
@@ -1212,7 +1222,7 @@ def verify_bundle_report(
     )
 
     try:
-        sig_result = verify_manifest_signature(
+        sig_result, verified_manifest_bytes = _verify_manifest_signature_with_bytes(
             root_resolved,
             manifest_path,
             public_key_path=public_key_path,
@@ -1248,7 +1258,11 @@ def verify_bundle_report(
     report_manifest_version: int | str
     if fmt == MANIFEST_FORMAT_JSON:
         schema_version, _algorithm, normalization, entries = (
-            _parse_and_validate_json_manifest(manifest_resolved, wrap_io_error=False)
+            _parse_and_validate_json_manifest(
+                manifest_resolved,
+                wrap_io_error=False,
+                raw_bytes=verified_manifest_bytes,
+            )
         )
         report_manifest_version = schema_version
         # Validate all SHA-256 hex digests up front so malformed digests exit 3
@@ -1260,7 +1274,11 @@ def verify_bundle_report(
                     f"Invalid SHA-256 hex digest for {item['path']}"
                 )
     else:
-        raw_bytes = manifest_resolved.read_bytes()
+        raw_bytes = (
+            verified_manifest_bytes
+            if verified_manifest_bytes is not None
+            else manifest_resolved.read_bytes()
+        )
         entries = parse_coreutils_manifest(raw_bytes)
         normalization = NORMALIZATION_RAW
         report_manifest_version = MANIFEST_FORMAT_COREUTILS

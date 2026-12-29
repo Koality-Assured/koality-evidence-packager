@@ -30,8 +30,11 @@ Safety invariants:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import errno
 import hashlib
+import hmac
 import os
 import re
 import stat
@@ -48,8 +51,10 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 from evidence_packager.packaging import (
+    CaseMismatchError,
     ManifestError,
     PathEscapeError,
+    _EntryMissingError,
     _format_manifest_display_path,
     _is_symlink_or_junction,
     _resolve_manifest_input_path,
@@ -63,11 +68,26 @@ ED25519_SIGNATURE_LENGTH = 64
 MAX_KEY_FILE_BYTES = 16_384  # 16 KiB (Ed25519 PEM keys are ~113-119 bytes)
 MAX_MANIFEST_FILE_BYTES = 64 * 1024 * 1024  # 64 MiB
 
-# Order L of the Ed25519 base point B (RFC 8032 Section 5.1).
+# Order L of the Ed25519 base point B and field prime p (RFC 8032 Section 5.1).
 _ED25519_ORDER_L = 2**252 + 27742317777372353535851937790883648493
+_ED25519_FIELD_P = 2**255 - 19
+
+# The 8 small-order torsion points on Curve25519 (order dividing 8, compressed).
+_ED25519_SMALL_ORDER_POINTS: frozenset[bytes] = frozenset(
+    bytes.fromhex(h)
+    for h in (
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+        "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+        "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85",
+        "0000000000000000000000000000000000000000000000000000000000000080",
+    )
+)
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
-_WINDOWS_DRIVE_RE = re.compile(r"\A[A-Za-z]:")
 
 _PRIVATE_KEY_PEM_RE = re.compile(
     rb"\A-----BEGIN PRIVATE KEY-----\n"
@@ -149,15 +169,29 @@ def _check_path_control_chars(raw: str | Path, *, label: str) -> None:
         raise ValueError(f"Control character is not permitted in {label}")
 
 
+def _is_drive_relative_path(path_arg: str | Path) -> bool:
+    """Return True for Windows drive-relative paths like ``C:foo`` or ``D:a/b``."""
+    raw = os.fspath(path_arg)
+    win = PureWindowsPath(raw)
+    return bool(win.drive) and not bool(win.root)
+
+
+def _reject_drive_relative_path(path_arg: str | Path, *, label: str) -> None:
+    if _is_drive_relative_path(path_arg):
+        raise SignatureError(f"Drive-relative path is not permitted for {label}")
+
+
 def _is_absolute_path_input(path_arg: str | Path) -> bool:
+    if _is_drive_relative_path(path_arg):
+        return False
     if isinstance(path_arg, Path):
-        return bool(path_arg.is_absolute() or path_arg.drive or path_arg.root)
+        return bool(path_arg.is_absolute() or (path_arg.drive and path_arg.root))
+    win = PureWindowsPath(path_arg)
     return (
         path_arg.startswith("/")
-        or PurePosixPath(path_arg).is_absolute()
-        or bool(_WINDOWS_DRIVE_RE.match(path_arg))
-        or bool(PureWindowsPath(path_arg).drive)
         or path_arg.startswith("\\")
+        or PurePosixPath(path_arg).is_absolute()
+        or (bool(win.drive) and bool(win.root))
     )
 
 
@@ -317,13 +351,25 @@ def _ensure_key_outside_bundle(
 
     # Also guard against a hardlink placing the same inode inside the bundle root.
     if key_stat is not None and key_stat.st_ino != 0:
-        for dirpath, _dirnames, filenames in os.walk(root_resolved, followlinks=False):
+
+        def _on_walk_error(exc: OSError) -> None:
+            raise KeyFileError(
+                "Unable to inspect bundle directory while checking private key "
+                f"isolation: {exc}"
+            ) from exc
+
+        for dirpath, _dirnames, filenames in os.walk(
+            root_resolved, onerror=_on_walk_error, followlinks=False
+        ):
             for filename in filenames:
                 candidate = Path(dirpath) / filename
                 try:
                     cand_stat = os.lstat(candidate)
-                except OSError:
-                    continue
+                except OSError as exc:
+                    raise KeyFileError(
+                        "Unable to stat bundle entry while checking private key "
+                        f"isolation: {exc}"
+                    ) from exc
                 if (
                     cand_stat.st_ino == key_stat.st_ino
                     and cand_stat.st_dev == key_stat.st_dev
@@ -349,6 +395,35 @@ def _normalize_pem_bytes(raw_bytes: bytes, *, label: str) -> bytes:
     return normalized
 
 
+def _extract_pem_der_body(pem_bytes: bytes, *, label: str) -> bytes:
+    """Decode the base64 body of a validated single-block PEM document."""
+    lines = pem_bytes.strip().split(b"\n")
+    b64_data = b"".join(lines[1:-1])
+    try:
+        return base64.b64decode(b64_data, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise KeyFileError(f"Invalid {label}: malformed base64 PEM payload") from exc
+
+
+def _check_canonical_ed25519_public_key(public_key: Ed25519PublicKey) -> None:
+    """Reject non-canonical (``y >= p``) or small-order Ed25519 public key points."""
+    raw_pub = public_key.public_bytes(
+        encoding=serialization.Encoding.Raw,
+        format=serialization.PublicFormat.Raw,
+    )
+    if len(raw_pub) != 32:
+        raise KeyFileError("Invalid Ed25519 public key length")
+    y_coord = int.from_bytes(raw_pub, "little") & ((1 << 255) - 1)
+    if y_coord >= _ED25519_FIELD_P:
+        raise KeyFileError(
+            "Non-canonical Ed25519 public key rejected (y >= 2^255 - 19)"
+        )
+    if raw_pub in _ED25519_SMALL_ORDER_POINTS:
+        raise KeyFileError(
+            "Small-order Ed25519 public key point rejected (RFC 8032 security check)"
+        )
+
+
 def load_ed25519_private_key(
     key_path: str | Path,
     *,
@@ -357,11 +432,12 @@ def load_ed25519_private_key(
     """Load and validate an unencrypted PKCS#8 PEM Ed25519 private key.
 
     Never includes key bytes in exception messages. Rejects encrypted keys
-    without passphrase support, non-Ed25519 key types, public keys, symlinks,
-    junctions, oversized files, POSIX group/world-readable files, and keys
-    located inside ``bundle_root``.
+    without passphrase support, non-Ed25519 key types, trailing DER garbage,
+    public keys, symlinks, junctions, oversized files, POSIX group/world-readable
+    files, and keys located inside ``bundle_root``.
     """
     _check_path_control_chars(key_path, label="private key path")
+    _reject_drive_relative_path(key_path, label="private key path")
     path = Path(key_path)
 
     # Check lexical containment before even opening the key file.
@@ -414,12 +490,23 @@ def load_ed25519_private_key(
             f"Unsupported private key algorithm ({type(key_obj).__name__}); "
             "only Ed25519 (RFC 8032) keys are permitted"
         )
+    decoded_der = _extract_pem_der_body(pem_bytes, label="private key")
+    canonical_der = key_obj.private_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+    if not hmac.compare_digest(decoded_der, canonical_der):
+        raise KeyFileError(
+            "Invalid private key: non-canonical PKCS#8 DER or trailing garbage detected"
+        )
     return key_obj
 
 
 def load_ed25519_public_key(key_path: str | Path) -> Ed25519PublicKey:
     """Load and validate a SubjectPublicKeyInfo PEM Ed25519 public key."""
     _check_path_control_chars(key_path, label="public key path")
+    _reject_drive_relative_path(key_path, label="public key path")
     path = Path(key_path)
 
     raw_bytes, _key_stat = _open_regular_file_bytes(
@@ -455,6 +542,7 @@ def load_ed25519_public_key(key_path: str | Path) -> Ed25519PublicKey:
             f"Unsupported public key algorithm ({type(key_obj).__name__}); "
             "only Ed25519 (RFC 8032) keys are permitted"
         )
+    _check_canonical_ed25519_public_key(key_obj)
     return key_obj
 
 
@@ -477,15 +565,25 @@ def _check_canonical_ed25519_signature(signature: bytes) -> None:
 def read_signature_file(signature_path: str | Path) -> bytes:
     """Safely read a raw 64-byte detached Ed25519 signature file."""
     _check_path_control_chars(signature_path, label="signature path")
+    _reject_drive_relative_path(signature_path, label="signature path")
     path = Path(signature_path)
-    raw_bytes, _stat = _open_regular_file_bytes(
-        path,
-        label="signature file",
-        max_bytes=ED25519_SIGNATURE_LENGTH,
-        exact_size=ED25519_SIGNATURE_LENGTH,
-        check_private_mode=False,
-        safety_error=SignatureVerificationError,
-    )
+    try:
+        raw_bytes, _stat = _open_regular_file_bytes(
+            path,
+            label="signature file",
+            max_bytes=ED25519_SIGNATURE_LENGTH,
+            exact_size=ED25519_SIGNATURE_LENGTH,
+            check_private_mode=False,
+            safety_error=SignatureVerificationError,
+        )
+    except FileNotFoundError as exc:
+        raise SignatureMissingError(
+            f"Detached signature file not found: {path.name}"
+        ) from exc
+    except OSError as exc:
+        raise SignatureVerificationError(
+            f"Unable to read signature file {path.name!r}: {exc}"
+        ) from exc
     _check_canonical_ed25519_signature(raw_bytes)
     return raw_bytes
 
@@ -498,6 +596,7 @@ def verify_signature_bytes(
         raise TypeError(f"message must be bytes, got {type(message).__name__}")
     if not isinstance(public_key, Ed25519PublicKey):
         raise KeyFileError("public_key must be an Ed25519PublicKey instance")
+    _check_canonical_ed25519_public_key(public_key)
     _check_canonical_ed25519_signature(signature)
     try:
         public_key.verify(signature, message)
@@ -505,6 +604,39 @@ def verify_signature_bytes(
         raise SignatureVerificationError(
             "Ed25519 signature verification failed (manifest modified or wrong public key)"
         ) from exc
+
+
+def _resolve_manifest_for_signing(
+    root_resolved: Path,
+    manifest_path: str | Path,
+    *,
+    error_cls: type[SignatureError],
+) -> Path:
+    """Resolve ``manifest_path`` while rejecting drive-relative, symlink, and junction paths."""
+    _reject_drive_relative_path(manifest_path, label="manifest path")
+    if _is_absolute_path_input(manifest_path):
+        if _is_unsafe_link_path(Path(manifest_path)):
+            raise error_cls(
+                "Symlink or junction is not permitted for manifest file: "
+                f"{Path(manifest_path).name!r}"
+            )
+        return _resolve_manifest_input_path(
+            root_resolved, manifest_path, strict_io_errors=True
+        )
+
+    rel = manifest_path.as_posix() if isinstance(manifest_path, Path) else manifest_path
+    try:
+        return _resolve_safe_path(
+            root_resolved,
+            rel,
+            must_exist=True,
+            reject_symlinks=True,
+            label="manifest path",
+        )
+    except _EntryMissingError as exc:
+        raise FileNotFoundError(f"Manifest file not found: {manifest_path}") from exc
+    except (PathEscapeError, CaseMismatchError) as exc:
+        raise error_cls(f"Unsafe manifest path: {exc}") from exc
 
 
 def _resolve_signature_output_path(
@@ -516,6 +648,7 @@ def _resolve_signature_output_path(
         return _default_signature_fs_path(manifest_resolved)
 
     _check_path_control_chars(signature_path, label="signature path")
+    _reject_drive_relative_path(signature_path, label="signature path")
     if _is_absolute_path_input(signature_path):
         sig_obj = Path(signature_path)
         if _is_unsafe_link_path(sig_obj):
@@ -529,13 +662,16 @@ def _resolve_signature_output_path(
         if isinstance(signature_path, Path)
         else signature_path
     )
-    return _resolve_safe_path(
-        root_resolved,
-        rel,
-        must_exist=False,
-        reject_symlinks=True,
-        label="signature path",
-    )
+    try:
+        return _resolve_safe_path(
+            root_resolved,
+            rel,
+            must_exist=False,
+            reject_symlinks=True,
+            label="signature path",
+        )
+    except (PathEscapeError, CaseMismatchError) as exc:
+        raise SignatureError(f"Unsafe signature output path: {exc}") from exc
 
 
 def _resolve_signature_input_path(
@@ -550,6 +686,7 @@ def _resolve_signature_input_path(
         return sig_fs, default_signature_path(manifest_path), False
 
     _check_path_control_chars(signature_path, label="signature path")
+    _reject_drive_relative_path(signature_path, label="signature path")
     display = _format_manifest_display_path(signature_path)
     if _is_absolute_path_input(signature_path):
         return Path(signature_path), display, True
@@ -567,9 +704,27 @@ def _resolve_signature_input_path(
             reject_symlinks=True,
             label="signature path",
         )
-    except PathEscapeError as exc:
+    except (PathEscapeError, CaseMismatchError) as exc:
         raise SignatureVerificationError(f"Unsafe signature path: {exc}") from exc
     return resolved, display, True
+
+
+def _check_exact_leaf_case(path: Path, *, label: str) -> None:
+    """Reject case-only mismatches on case-insensitive filesystems (Windows/macOS)."""
+    try:
+        entries = os.listdir(path.parent)
+    except OSError as exc:
+        raise SignatureVerificationError(
+            f"Unable to list directory for {label} {path.name!r}: {exc}"
+        ) from exc
+    if path.name in entries:
+        return
+    folded = path.name.casefold()
+    matches = [entry for entry in entries if entry.casefold() == folded]
+    if matches:
+        raise SignatureVerificationError(
+            f"Case mismatch for {label}: on disk {matches[0]!r}, expected {path.name!r}"
+        )
 
 
 def _has_junction_ancestor(path: Path) -> bool:
@@ -626,14 +781,8 @@ def sign_manifest(
     _check_path_control_chars(manifest_path, label="manifest path")
     _check_path_control_chars(private_key_path, label="private key path")
     root_resolved = _validate_root(root)
-    if _is_absolute_path_input(manifest_path) and _is_unsafe_link_path(
-        Path(manifest_path)
-    ):
-        raise SignatureError(
-            f"Symlink or junction is not permitted for manifest file: {Path(manifest_path).name!r}"
-        )
-    manifest_resolved = _resolve_manifest_input_path(
-        root_resolved, manifest_path, strict_io_errors=True
+    manifest_resolved = _resolve_manifest_for_signing(
+        root_resolved, manifest_path, error_cls=SignatureError
     )
 
     sig_out = _resolve_signature_output_path(
@@ -717,46 +866,28 @@ def sign_manifest(
     )
 
 
-def verify_manifest_signature(
+def _verify_manifest_signature_with_bytes(
     root: str | Path,
     manifest_path: str | Path,
     public_key_path: str | Path | None = None,
     signature_path: str | Path | None = None,
     *,
     require_signature: bool = False,
-) -> SignatureVerificationResult:
-    """Validate the detached Ed25519 signature over ``manifest_path``.
+) -> tuple[SignatureVerificationResult, bytes | None]:
+    """Verify detached signature and return ``(result, authenticated_manifest_bytes)``.
 
-    Returns a :class:`SignatureVerificationResult` with ``status`` in:
-
-    - ``"unsigned"``: no signature file present, and neither ``signature_path``,
-      ``public_key_path``, nor ``require_signature`` was supplied.
-    - ``"verified"``: valid canonical 64-byte Ed25519 signature verified over
-      exact manifest bytes with the supplied Ed25519 public key.
-    - Raises :class:`SignatureVerificationError` or :class:`KeyFileError` (fail
-      closed, exit ``2``) if:
-      - ``require_signature`` is True, ``signature_path`` is explicitly supplied,
-        or ``public_key_path`` is supplied, and the signature file is missing;
-      - a signature file is present (including a dangling symlink) and
-        ``public_key_path`` is omitted;
-      - the signature file is a symlink/junction/non-regular file, wrong length,
-        or non-canonical (``S >= L``);
-      - the public key file is missing, unsafe, malformed, or non-Ed25519; or
-      - the signature does not match the exact manifest bytes or public key.
+    Returns ``(result, None)`` when unsigned; returns ``(result, manifest_bytes)``
+    when verified so callers parse the exact authenticated byte sequence without
+    re-reading the manifest from disk (preventing TOCTOU swaps).
     """
     _check_path_control_chars(manifest_path, label="manifest path")
     root_resolved = _validate_root(root)
-    if _is_absolute_path_input(manifest_path) and _is_unsafe_link_path(
-        Path(manifest_path)
-    ):
-        raise SignatureVerificationError(
-            f"Symlink or junction is not permitted for manifest file: {Path(manifest_path).name!r}"
-        )
-    manifest_resolved = _resolve_manifest_input_path(
-        root_resolved, manifest_path, strict_io_errors=True
+    manifest_resolved = _resolve_manifest_for_signing(
+        root_resolved, manifest_path, error_cls=SignatureVerificationError
     )
     if public_key_path is not None:
         _check_path_control_chars(public_key_path, label="public key path")
+        _reject_drive_relative_path(public_key_path, label="public key path")
     pub_display = (
         _format_manifest_display_path(public_key_path)
         if public_key_path is not None
@@ -773,13 +904,19 @@ def verify_manifest_signature(
             raise SignatureMissingError(
                 f"Detached signature file not found: {sig_display}"
             )
-        return SignatureVerificationResult(
-            status=SIGNATURE_STATUS_UNSIGNED,
-            algorithm=SIGNATURE_ALGORITHM_ED25519,
-            signature_path=None,
-            public_key_path=None,
-            detail="No detached signature present (optional signing not used)",
+        return (
+            SignatureVerificationResult(
+                status=SIGNATURE_STATUS_UNSIGNED,
+                algorithm=SIGNATURE_ALGORITHM_ED25519,
+                signature_path=None,
+                public_key_path=None,
+                detail="No detached signature present (optional signing not used)",
+            ),
+            None,
         )
+
+    if not explicit_sig:
+        _check_exact_leaf_case(sig_fs_path, label="signature file")
 
     if public_key_path is None:
         raise SignatureVerificationError(
@@ -806,10 +943,51 @@ def verify_manifest_signature(
     )
 
     verify_signature_bytes(manifest_bytes, signature, public_key)
-    return SignatureVerificationResult(
-        status=SIGNATURE_STATUS_VERIFIED,
-        algorithm=SIGNATURE_ALGORITHM_ED25519,
-        signature_path=sig_display,
-        public_key_path=pub_display,
-        detail="Detached Ed25519 signature verified over exact manifest bytes",
+    return (
+        SignatureVerificationResult(
+            status=SIGNATURE_STATUS_VERIFIED,
+            algorithm=SIGNATURE_ALGORITHM_ED25519,
+            signature_path=sig_display,
+            public_key_path=pub_display,
+            detail="Detached Ed25519 signature verified over exact manifest bytes",
+        ),
+        manifest_bytes,
     )
+
+
+def verify_manifest_signature(
+    root: str | Path,
+    manifest_path: str | Path,
+    public_key_path: str | Path | None = None,
+    signature_path: str | Path | None = None,
+    *,
+    require_signature: bool = False,
+) -> SignatureVerificationResult:
+    """Validate the detached Ed25519 signature over ``manifest_path``.
+
+    Returns a :class:`SignatureVerificationResult` with ``status`` in:
+
+    - ``"unsigned"``: no signature file present, and neither ``signature_path``,
+      ``public_key_path``, nor ``require_signature`` was supplied.
+    - ``"verified"``: valid canonical 64-byte Ed25519 signature verified over
+      exact manifest bytes with the supplied Ed25519 public key.
+    - Raises :class:`SignatureVerificationError` or :class:`KeyFileError` (fail
+      closed, exit ``2``) if:
+      - ``require_signature`` is True, ``signature_path`` is explicitly supplied,
+        or ``public_key_path`` is supplied, and the signature file is missing;
+      - a signature file is present (including a dangling symlink) and
+        ``public_key_path`` is omitted;
+      - the signature file is a symlink/junction/non-regular file, wrong length,
+        unreadable, case-mismatched, or non-canonical (``S >= L``);
+      - the public key file is missing, unsafe, malformed, small-order,
+        non-canonical, or non-Ed25519; or
+      - the signature does not match the exact manifest bytes or public key.
+    """
+    result, _manifest_bytes = _verify_manifest_signature_with_bytes(
+        root,
+        manifest_path,
+        public_key_path=public_key_path,
+        signature_path=signature_path,
+        require_signature=require_signature,
+    )
+    return result

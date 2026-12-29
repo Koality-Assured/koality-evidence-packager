@@ -38,6 +38,7 @@ from evidence_packager import (
     SIGNATURE_STATUS_UNSIGNED,
     SIGNATURE_STATUS_VERIFIED,
     KeyFileError,
+    PathEscapeError,
     SignatureError,
     SignatureMissingError,
     SignatureVerificationError,
@@ -914,3 +915,319 @@ class TestKeySafetyAndHardening:
             )
             == EXIT_USAGE_ERROR
         )
+
+
+class TestRound1ReviewRegressions:
+    def test_unreadable_signature_file_fails_closed_exit_2_with_report(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        bundle = tmp_path / "bundle"
+        keys = tmp_path / "keys"
+        _make_bundle(bundle)
+        ed_priv, ed_pub = _make_ed25519_keypair(keys)
+        res = sign_manifest(bundle, DEFAULT_MANIFEST_FILENAME, ed_priv)
+        sig_path = res.signature_path
+
+        orig_open = os.open
+
+        def _deny_sig_open(path: object, flags: int, *args: object, **kwargs: object):
+            if Path(os.fspath(path)) == sig_path:
+                raise PermissionError("simulated signature read denied")
+            return orig_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _deny_sig_open)
+        rc = cli_main(
+            [
+                "verify",
+                "--root",
+                str(bundle),
+                "--public-key",
+                str(ed_pub),
+            ]
+        )
+        assert rc == EXIT_INTEGRITY_FAILURE
+        report = json.loads(capsys.readouterr().out)
+        assert report["status"] == "failed"
+        assert report["signature"]["status"] == SIGNATURE_STATUS_FAILED
+        assert "Unable to read signature file" in report["signature"]["detail"]
+
+    def test_no_toctou_double_read_of_signed_manifest(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundle = tmp_path / "bundle"
+        keys = tmp_path / "keys"
+        manifest = _make_bundle(bundle)
+        ed_priv, ed_pub = _make_ed25519_keypair(keys)
+        sign_manifest(bundle, DEFAULT_MANIFEST_FILENAME, ed_priv)
+
+        # Fail immediately if Path.read_bytes is ever called on the manifest after
+        # signature verification (both verify_bundle_report and verify_manifest
+        # must parse the authenticated bytes returned by _verify_manifest_signature_with_bytes).
+        orig_read_bytes = Path.read_bytes
+
+        def _forbid_manifest_reread(self: Path) -> bytes:
+            if self.resolve() == manifest.resolve():
+                raise AssertionError(
+                    "TOCTOU regression: manifest re-read via Path.read_bytes"
+                )
+            return orig_read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", _forbid_manifest_reread)
+        report = verify_bundle_report(
+            bundle, DEFAULT_MANIFEST_FILENAME, public_key_path=ed_pub
+        )
+        assert report["status"] == "verified"
+        assert report["signature"]["status"] == SIGNATURE_STATUS_VERIFIED
+
+        legacy = verify_manifest(
+            bundle, DEFAULT_MANIFEST_FILENAME, public_key_path=ed_pub
+        )
+        assert legacy.verified == 2
+
+    def test_sign_relative_escape_and_symlink_signature_output_exit_2(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        bundle = tmp_path / "bundle"
+        keys = tmp_path / "keys"
+        _make_bundle(bundle)
+        ed_priv, _ed_pub = _make_ed25519_keypair(keys)
+
+        rc = cli_main(
+            [
+                "sign",
+                "--root",
+                str(bundle),
+                "--private-key",
+                str(ed_priv),
+                "--signature",
+                "../escape.sig",
+            ]
+        )
+        assert rc == EXIT_INTEGRITY_FAILURE
+        assert "Unsafe signature output path" in capsys.readouterr().err
+
+        # Also check Windows drive-relative path rejection on sign & verify.
+        rc_drive = cli_main(
+            [
+                "sign",
+                "--root",
+                str(bundle),
+                "--private-key",
+                "C:relative.key",
+            ]
+        )
+        assert rc_drive == EXIT_INTEGRITY_FAILURE
+        assert "Drive-relative" in capsys.readouterr().err
+
+    def test_sign_relative_ntfs_junction_manifest_and_sig_exit_2(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        if os.name != "nt":
+            pytest.skip("NTFS junctions only exist on Windows")
+        bundle = tmp_path / "bundle"
+        outside = tmp_path / "outside"
+        keys = tmp_path / "keys"
+        _make_bundle(bundle)
+        outside.mkdir()
+        (outside / "m.json").write_bytes(
+            (bundle / DEFAULT_MANIFEST_FILENAME).read_bytes()
+        )
+        ed_priv, ed_pub = _make_ed25519_keypair(keys)
+        junc = bundle / "junc_sub"
+        proc = subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(junc), str(outside)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            pytest.skip(f"Unable to create NTFS junction: {proc.stderr.strip()}")
+        try:
+            assert (
+                cli_main(
+                    [
+                        "sign",
+                        "--root",
+                        str(bundle),
+                        "--private-key",
+                        str(ed_priv),
+                        "--signature",
+                        "junc_sub/out.sig",
+                    ]
+                )
+                == EXIT_INTEGRITY_FAILURE
+            )
+            capsys.readouterr()
+
+            assert (
+                cli_main(
+                    [
+                        "sign",
+                        "--root",
+                        str(bundle),
+                        "--manifest",
+                        "junc_sub/m.json",
+                        "--private-key",
+                        str(ed_priv),
+                    ]
+                )
+                == EXIT_INTEGRITY_FAILURE
+            )
+            capsys.readouterr()
+
+            with pytest.raises(PathEscapeError, match="escapes bundle root"):
+                verify_bundle_report(bundle, "junc_sub/m.json", public_key_path=ed_pub)
+
+            # Internal NTFS junction stays inside root, so only reject_symlinks=True catches it.
+            inner = bundle / "inner_dir"
+            inner.mkdir()
+            (inner / "m.json").write_bytes(
+                (bundle / DEFAULT_MANIFEST_FILENAME).read_bytes()
+            )
+            junc_int = bundle / "junc_int"
+            proc_int = subprocess.run(
+                ["cmd.exe", "/c", "mklink", "/J", str(junc_int), str(inner)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc_int.returncode == 0:
+                try:
+                    assert (
+                        cli_main(
+                            [
+                                "sign",
+                                "--root",
+                                str(bundle),
+                                "--manifest",
+                                "junc_int/m.json",
+                                "--private-key",
+                                str(ed_priv),
+                            ]
+                        )
+                        == EXIT_INTEGRITY_FAILURE
+                    )
+                    capsys.readouterr()
+
+                    rep = verify_bundle_report(
+                        bundle, "junc_int/m.json", public_key_path=ed_pub
+                    )
+                    assert rep["status"] == "failed"
+                    assert rep["signature"]["status"] == SIGNATURE_STATUS_FAILED
+                finally:
+                    if junc_int.exists():
+                        os.rmdir(junc_int)
+        finally:
+            if junc.exists():
+                os.rmdir(junc)
+
+    def test_private_key_trailing_der_garbage_rejected(self, tmp_path: Path) -> None:
+        import base64
+
+        keys = tmp_path / "keys"
+        ed_priv, _ed_pub = _make_ed25519_keypair(keys)
+        lines = ed_priv.read_bytes().strip().split(b"\n")
+        raw_der = base64.b64decode(b"".join(lines[1:-1]))
+        dirty_der = raw_der + b"\x00\x01\x02\x03"
+        dirty_pem = (
+            b"-----BEGIN PRIVATE KEY-----\n"
+            + base64.b64encode(dirty_der)
+            + b"\n-----END PRIVATE KEY-----\n"
+        )
+        dirty_path = _write_bytes(keys / "dirty.key", dirty_pem, mode=0o600)
+        with pytest.raises(KeyFileError, match="non-canonical PKCS#8 DER"):
+            load_ed25519_private_key(dirty_path)
+
+    def test_small_order_and_non_canonical_public_key_points_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        from evidence_packager.signing import (
+            _ED25519_FIELD_P,
+            _ED25519_SMALL_ORDER_POINTS,
+            _check_canonical_ed25519_public_key,
+        )
+
+        # Build SPKI PEM for the identity small-order point and verify loader rejects it.
+        spki_prefix = bytes.fromhex("302a300506032b6570032100")
+        import base64
+
+        keys = tmp_path / "keys"
+        for idx, pt in enumerate(sorted(_ED25519_SMALL_ORDER_POINTS)):
+            pem = (
+                b"-----BEGIN PUBLIC KEY-----\n"
+                + base64.b64encode(spki_prefix + pt)
+                + b"\n-----END PUBLIC KEY-----\n"
+            )
+            p = _write_bytes(keys / f"small_{idx}.pub", pem, mode=0o644)
+            with pytest.raises(KeyFileError, match="Small-order"):
+                load_ed25519_public_key(p)
+
+        # Verify non-canonical y >= p is rejected via mock public key bytes.
+        class _FakeNonCanonPub:
+            def public_bytes(self, encoding: object, format: object) -> bytes:
+                return _ED25519_FIELD_P.to_bytes(32, "little")
+
+        with pytest.raises(KeyFileError, match="Non-canonical"):
+            _check_canonical_ed25519_public_key(_FakeNonCanonPub())  # type: ignore[arg-type]
+
+    def test_sibling_signature_case_mismatch_rejected(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundle = tmp_path / "bundle"
+        keys = tmp_path / "keys"
+        _make_bundle(bundle)
+        ed_priv, ed_pub = _make_ed25519_keypair(keys)
+        res = sign_manifest(bundle, DEFAULT_MANIFEST_FILENAME, ed_priv)
+        orig_listdir = os.listdir
+
+        def _fake_listdir(path: Path | str) -> list[str]:
+            entries = orig_listdir(path)
+            if Path(path).resolve() == res.signature_path.parent.resolve():
+                return [
+                    "Evidence-Manifest.json.sig" if e == res.signature_path.name else e
+                    for e in entries
+                ]
+            return entries
+
+        monkeypatch.setattr(os, "listdir", _fake_listdir)
+        rep = verify_bundle_report(
+            bundle, DEFAULT_MANIFEST_FILENAME, public_key_path=ed_pub
+        )
+        assert rep["status"] == "failed"
+        assert rep["signature"]["status"] == SIGNATURE_STATUS_FAILED
+        assert "Case mismatch" in rep["signature"]["detail"]
+
+    def test_ensure_key_outside_bundle_walk_error_raises_key_file_error(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundle = tmp_path / "bundle"
+        keys = tmp_path / "keys"
+        _make_bundle(bundle)
+        ed_priv, _ed_pub = _make_ed25519_keypair(keys)
+
+        def _failing_walk(
+            top: object, onerror: object = None, followlinks: bool = False
+        ):
+            if callable(onerror):
+                onerror(PermissionError("simulated walk denied"))
+            return iter(())
+
+        monkeypatch.setattr(os, "walk", _failing_walk)
+        with pytest.raises(KeyFileError, match="Unable to inspect bundle directory"):
+            sign_manifest(bundle, DEFAULT_MANIFEST_FILENAME, ed_priv)
+
+    def test_legacy_cli_maps_signature_error_to_exit_2(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        bundle = tmp_path / "bundle"
+        keys = tmp_path / "keys"
+        _make_bundle(bundle)
+        ed_priv, _ed_pub = _make_ed25519_keypair(keys)
+        sign_manifest(bundle, DEFAULT_MANIFEST_FILENAME, ed_priv)
+
+        rc = cli_main(["--root", str(bundle)])
+        assert rc == EXIT_INTEGRITY_FAILURE
+        assert "Signature verification error" in capsys.readouterr().err

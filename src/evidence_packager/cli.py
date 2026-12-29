@@ -486,6 +486,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"(schema=v{result.manifest_version}, normalization={result.hash_normalization!r}).\n",
         )
         return EXIT_OK
+    except SignatureError as exc:
+        _write_utf8_lf(sys.stderr, f"Signature verification error: {exc}\n")
+        return EXIT_INTEGRITY_FAILURE
     except (OSError, UnicodeError, ValueError) as exc:
         _write_utf8_lf(sys.stderr, f"SHA-256 manifest error: {exc}\n")
         return EXIT_USAGE_ERROR
