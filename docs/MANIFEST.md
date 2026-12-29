@@ -171,7 +171,7 @@ Other legacy dict-shaped `koality-whitepapers` manifests (where `files` is a JSO
     "files"
   ],
   "properties": {
-    "manifest_version": { "const": 1 },
+    "manifest_version": { "type": "integer", "const": 1 },
     "hash_algorithm": { "const": "SHA-256" },
     "hash_normalization": {
       "enum": [
@@ -197,3 +197,47 @@ Other legacy dict-shaped `koality-whitepapers` manifests (where `files` is a JSO
   }
 }
 ```
+
+---
+
+## Tamper Report Schema (`report_version: "1"`, Slice 3)
+
+The `verify` subcommand (`koality-evidence-packager verify ...`) and `verify_bundle_report(root, manifest_path, fmt="json")` evaluate every entry without stopping on the first error and emit a deterministic JSON tamper report (2-space indent, fixed key order, LF line endings, single trailing LF, UTF-8):
+
+| Top-Level Key | Type | Description |
+| --- | --- | --- |
+| `report_version` | string | Fixed `"1"`. |
+| `manifest_path` | string | Manifest path as supplied (POSIX-normalized when passed as `Path`). |
+| `manifest_version` | integer or string | `0` (Slice 0 legacy JSON), `1` (schema v1 JSON), or `"coreutils"`. |
+| `status` | string | `"verified"` when `failed_count == 0`, otherwise `"failed"`. |
+| `total_files` | integer | Total number of entries declared in the manifest. |
+| `verified_count` | integer | Number of entries that passed all checks. |
+| `failed_count` | integer | Number of entries in `failures`. |
+| `failures` | array | Failure objects sorted lexicographically by `(path, kind)`. |
+
+Each object in `failures` has fixed key order: `path`, `kind`, `expected_sha256`, `actual_sha256`, `expected_size`, `actual_size`, `detail`.
+
+Failure `kind` values:
+
+- `missing`: target file or parent directory does not exist on disk.
+- `mismatch`: SHA-256 digest and/or schema v1 `size` differs from manifest (`detail` includes `size_mismatch` whenever `size` differs).
+- `unreadable`: target is not a regular file, or `stat`/listing/read raised `OSError`.
+- `case_mismatch`: on-disk segment differs only in letter case.
+- `path_escape`: path violates traversal/separator/reserved-name/alias/symlink rules or references the manifest itself.
+
+### Exit Codes (`verify` subcommand)
+
+| Code | Meaning |
+| --- | --- |
+| `0` | All entries verified (report emitted). |
+| `1` | Usage or environment error (invalid CLI args, unreadable/missing manifest file outside manifest content). |
+| `2` | At least one integrity failure (tamper report still written to `--report-out` or stdout). |
+| `3` | Malformed manifest (JSON syntax error, schema violation, unknown `manifest_version`, invalid hex, malformed coreutils line). |
+
+---
+
+## GNU Coreutils Interop (`--format coreutils`, Slice 3)
+
+- Format per line: `<prefix><hex64> <mode><filename>\n` where `<hex64>` is 64 lowercase hex characters and `<mode>` is `*` (binary, default for raw hashing) or ` ` (text, used for CRLF/CR-to-LF normalization).
+- Filenames containing `\`, `\n`, or `\r` receive a leading `\` line prefix with `\` → `\\`, `\n` → `\n`, and `\r` → `\r` escaping per GNU coreutils `sha256sum`.
+- Verification defaults to raw bytes (`"none"`), rejects malformed lines / bad hex / bad escapes / BOM / invalid UTF-8 / duplicates with exit `3`, and applies the same bundle path-safety rules (`path_escape` for backslashes, traversal, reserved names, etc.) with exit `2`.

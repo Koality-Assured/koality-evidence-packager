@@ -1,8 +1,8 @@
-"""Thin CLI wrapper for SHA-256 manifest generation and verification (Slices 0-1).
+"""CLI wrapper for SHA-256 manifest generation, verification, and tamper reports.
 
-Full ``pack``, ``verify`` (multi-error tamper report and GNU ``sha256sum``
-interop), and ``sign`` subcommands with exit codes ``0/1/2/3`` land in Slices
-2-4.
+Supports the Slice 3 ``verify`` subcommand (multi-error JSON tamper report,
+GNU coreutils ``sha256sum`` interop, and stable exit codes ``0/1/2/3``) while
+preserving Slice 0-1 flag-based invocation (``--root``/``--manifest``/``--write``).
 """
 
 from __future__ import annotations
@@ -11,20 +11,44 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import NoReturn, TextIO
 
 from evidence_packager.packaging import (
+    DEFAULT_COREUTILS_FILENAME,
     DEFAULT_MANIFEST_FILENAME,
     DEFAULT_NORMALIZATION,
+    EXIT_INTEGRITY_FAILURE,
+    EXIT_MALFORMED,
+    EXIT_OK,
+    EXIT_USAGE_ERROR,
     LEGACY_MANIFEST_FILENAME,
+    MANIFEST_FORMAT_COREUTILS,
+    MANIFEST_FORMAT_JSON,
     MANIFEST_SCHEMA_VERSION_V0,
     MANIFEST_SCHEMA_VERSION_V1,
+    MalformedManifestError,
+    ManifestError,
+    generate_coreutils_manifest,
     generate_manifest,
+    serialize_manifest,
+    verify_bundle_report,
     verify_manifest,
 )
 
 DEFAULT_MANIFEST = DEFAULT_MANIFEST_FILENAME
 DEFAULT_MANIFEST_V0 = LEGACY_MANIFEST_FILENAME
+DEFAULT_COREUTILS = DEFAULT_COREUTILS_FILENAME
+
+
+class _CliUsageError(Exception):
+    """Raised on argparse errors so Slice 3 ``verify`` exits ``1``, not ``2``."""
+
+
+class _VerifyArgumentParser(argparse.ArgumentParser):
+    """ArgumentParser variant that maps usage errors to exit code ``1``."""
+
+    def error(self, message: str) -> NoReturn:
+        raise _CliUsageError(message)
 
 
 def _write_utf8_lf(stream: TextIO, text: str) -> None:
@@ -39,10 +63,106 @@ def _write_utf8_lf(stream: TextIO, text: str) -> None:
         stream.flush()
 
 
+def _write_report_file(report_out: Path, report_text: str) -> None:
+    """Write a JSON tamper report as raw UTF-8 LF bytes."""
+    report_out.parent.mkdir(parents=True, exist_ok=True)
+    report_out.write_bytes(report_text.encode("utf-8"))
+
+
+def _run_verify_subcommand(argv: Sequence[str]) -> int:
+    parser = _VerifyArgumentParser(
+        prog="koality-evidence-packager verify",
+        description=(
+            "Verify every manifest entry and emit a machine-readable JSON tamper "
+            "report (exit 0 verified, 1 usage/env error, 2 integrity failure, "
+            "3 malformed manifest)."
+        ),
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path("."),
+        help="Bundle root directory (default: current directory).",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=str,
+        default=None,
+        help=(
+            "Manifest path relative to --root or absolute "
+            f"(default: {DEFAULT_MANIFEST} for --format json, "
+            f"{DEFAULT_COREUTILS} for --format coreutils)."
+        ),
+    )
+    parser.add_argument(
+        "--format",
+        dest="fmt",
+        choices=(MANIFEST_FORMAT_JSON, MANIFEST_FORMAT_COREUTILS),
+        default=MANIFEST_FORMAT_JSON,
+        help="Manifest format to verify (default: json).",
+    )
+    parser.add_argument(
+        "--report-out",
+        type=Path,
+        default=None,
+        help=(
+            "Optional file path to write the JSON tamper report as raw UTF-8 LF "
+            "bytes. When omitted, the report JSON is written to stdout."
+        ),
+    )
+
+    try:
+        args = parser.parse_args(argv)
+    except _CliUsageError as exc:
+        _write_utf8_lf(sys.stderr, f"Usage error: {exc}\n")
+        return EXIT_USAGE_ERROR
+
+    manifest_arg = (
+        args.manifest
+        if args.manifest is not None
+        else (
+            DEFAULT_MANIFEST if args.fmt == MANIFEST_FORMAT_JSON else DEFAULT_COREUTILS
+        )
+    )
+
+    try:
+        report = verify_bundle_report(args.root, manifest_arg, fmt=args.fmt)
+    except MalformedManifestError as exc:
+        _write_utf8_lf(sys.stderr, f"Malformed manifest error: {exc}\n")
+        return EXIT_MALFORMED
+    except (OSError, UnicodeError, ManifestError, ValueError) as exc:
+        _write_utf8_lf(sys.stderr, f"SHA-256 manifest error: {exc}\n")
+        return EXIT_USAGE_ERROR
+
+    report_text = serialize_manifest(report)
+    if args.report_out is not None:
+        try:
+            _write_report_file(args.report_out, report_text)
+        except OSError as exc:
+            _write_utf8_lf(
+                sys.stderr, f"Unable to write tamper report {args.report_out}: {exc}\n"
+            )
+            return EXIT_USAGE_ERROR
+    else:
+        _write_utf8_lf(sys.stdout, report_text)
+
+    if report["status"] == "verified":
+        return EXIT_OK
+    return EXIT_INTEGRITY_FAILURE
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "verify":
+        return _run_verify_subcommand(raw_argv[1:])
+
     parser = argparse.ArgumentParser(
         prog="koality-evidence-packager",
-        description="Generate or verify deterministic SHA-256 manifests (Slices 0-1).",
+        description=(
+            "Generate or verify deterministic SHA-256 manifests (Slices 0, 1, 3). "
+            "Use 'koality-evidence-packager verify ...' for multi-error tamper "
+            "reports and exit codes 0/1/2/3."
+        ),
     )
     parser.add_argument(
         "--root",
@@ -57,7 +177,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         help=(
             "Manifest path relative to --root or absolute "
             f"(default: {DEFAULT_MANIFEST} for schema v1 / verify, "
-            f"{DEFAULT_MANIFEST_V0} for --write --schema-version 0)."
+            f"{DEFAULT_MANIFEST_V0} for --write --schema-version 0, "
+            f"{DEFAULT_COREUTILS} for --write --format coreutils)."
         ),
     )
     parser.add_argument(
@@ -66,12 +187,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Generate and write the manifest from the provided relative paths.",
     )
     parser.add_argument(
+        "--format",
+        dest="fmt",
+        choices=(MANIFEST_FORMAT_JSON, MANIFEST_FORMAT_COREUTILS),
+        default=MANIFEST_FORMAT_JSON,
+        help="Manifest format when using --write (default: json).",
+    )
+    parser.add_argument(
         "--schema-version",
         type=int,
         choices=(MANIFEST_SCHEMA_VERSION_V0, MANIFEST_SCHEMA_VERSION_V1),
         default=None,
         help=(
-            "Manifest schema version when using --write (default: 1). "
+            "Manifest schema version when using --write --format json (default: 1). "
             "Verification auto-detects schema v1 and Slice 0 legacy manifests."
         ),
     )
@@ -89,12 +217,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         nargs="*",
         help="Relative POSIX file paths to include when using --write.",
     )
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     try:
         if args.write:
             if not args.paths:
                 raise ValueError("--write requires at least one relative file path")
+
+            if args.fmt == MANIFEST_FORMAT_COREUTILS:
+                if args.schema_version is not None:
+                    raise ValueError(
+                        "--schema-version is only valid with --format json"
+                    )
+                manifest_arg = (
+                    args.manifest if args.manifest is not None else DEFAULT_COREUTILS
+                )
+                content = generate_coreutils_manifest(
+                    args.root,
+                    args.paths,
+                    hash_normalization=args.normalization,
+                    manifest_path=manifest_arg,
+                )
+                line_count = len(content.splitlines())
+                _write_utf8_lf(
+                    sys.stdout,
+                    f"Wrote {line_count} SHA-256 digests "
+                    f"(format=coreutils, normalization={args.normalization!r}) "
+                    f"to {manifest_arg}.\n",
+                )
+                return EXIT_OK
+
             schema_version = (
                 MANIFEST_SCHEMA_VERSION_V1
                 if args.schema_version is None
@@ -122,8 +274,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"(schema=v{schema_version}, normalization={manifest['hash_normalization']!r}) "
                 f"to {manifest_arg}.\n",
             )
-            return 0
+            return EXIT_OK
 
+        if args.fmt != MANIFEST_FORMAT_JSON:
+            raise ValueError(
+                "--format coreutils without --write requires the 'verify' subcommand"
+            )
         if args.schema_version is not None:
             raise ValueError(
                 "--schema-version is only valid with --write; "
@@ -139,10 +295,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Verified {result.verified} files in {result.manifest_path.name} "
             f"(schema=v{result.manifest_version}, normalization={result.hash_normalization!r}).\n",
         )
-        return 0
+        return EXIT_OK
     except (OSError, UnicodeError, ValueError) as exc:
         _write_utf8_lf(sys.stderr, f"SHA-256 manifest error: {exc}\n")
-        return 1
+        return EXIT_USAGE_ERROR
 
 
 if __name__ == "__main__":
