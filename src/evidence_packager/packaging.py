@@ -1,9 +1,10 @@
-"""Core SHA-256 manifest generation and verification library (Slices 0, 1, 3).
+"""Core SHA-256 manifest generation, packing, and verification library (Slices 0-3).
 
 Hardened extraction of the per-paper ``verify_sha256_manifest.py`` pattern from
 ``Koality-Assured/koality-whitepapers``, extended with schema v1
 (``manifest_version: 1``, per-entry ``size``, canonical lexicographic ordering,
-and strict key rejection), multi-failure tamper reports
+and strict key rejection), deterministic zip archive packing
+(:func:`pack_bundle`), multi-failure tamper reports
 (:func:`verify_bundle_report`), and GNU coreutils ``sha256sum`` interop.
 Performs zero network calls and zero LLM calls.
 """
@@ -17,6 +18,8 @@ import math
 import os
 import re
 import stat
+import tempfile
+import zipfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -58,6 +61,13 @@ SUPPORTED_NORMALIZATIONS: frozenset[str] = frozenset(
     }
 )
 MAX_JSON_DEPTH = 64
+
+DETERMINISTIC_ZIP_DATE_TIME: tuple[int, int, int, int, int, int] = (1980, 1, 1, 0, 0, 0)
+DETERMINISTIC_ZIP_CREATE_SYSTEM = 3
+DETERMINISTIC_ZIP_EXTERNAL_ATTR = (stat.S_IFREG | 0o644) << 16
+DETERMINISTIC_ZIP_COMPRESSION = zipfile.ZIP_DEFLATED
+DETERMINISTIC_ZIP_COMPRESSLEVEL = 9
+DETERMINISTIC_ZIP_VERSION = 20
 
 _V0_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {"hash_algorithm", "hash_normalization", "files"}
@@ -117,6 +127,19 @@ class VerificationResult:
     hash_normalization: str
     files: tuple[str, ...]
     manifest_version: int = MANIFEST_SCHEMA_VERSION_V0
+
+
+@dataclass(frozen=True)
+class PackResult:
+    """Result returned by :func:`pack_bundle` when an archive is created."""
+
+    archive_path: Path
+    manifest_path: str
+    file_count: int
+    member_count: int
+    archive_sha256: str
+    archive_size: int
+    hash_normalization: str
 
 
 def normalized_bytes(
@@ -451,11 +474,30 @@ def _check_segment_case(parent: Path, segment: str, rel: str) -> None:
         raise PathEscapeError(f"Non-canonical path alias is not permitted for {rel!r}")
 
 
+def _is_symlink_or_junction(path: Path) -> bool:
+    """Return True when ``path`` is a symlink, NTFS junction, or reparse point."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    file_attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+    if file_attrs and (file_attrs & reparse_flag):
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None and isjunction(path):
+        return True
+    return False
+
+
 def _resolve_safe_path(
     root_resolved: Path,
     rel: str,
     *,
     must_exist: bool,
+    reject_symlinks: bool = False,
     label: str = "path",
 ) -> Path:
     """Resolve ``rel`` inside ``root_resolved`` with escape and case checks."""
@@ -473,6 +515,10 @@ def _resolve_safe_path(
             raise _EntryMissingError(f"Missing manifest file: {rel}")
 
         current = current / segment
+        if reject_symlinks and _is_symlink_or_junction(current):
+            raise PathEscapeError(
+                f"Symlink or junction is not permitted in {label}: {rel!r}"
+            )
         if current.is_symlink() or current.exists():
             resolved_step = current.resolve(strict=False)
             if not resolved_step.is_relative_to(root_resolved):
@@ -1286,3 +1332,317 @@ def verify_bundle_report(
         "failed_count": len(failures),
         "failures": failures,
     }
+
+
+def walk_bundle_files(
+    root: str | Path,
+    *,
+    exclude: Sequence[str] = (),
+) -> list[str]:
+    """Deterministically walk ``root`` and return sorted POSIX relative file paths.
+
+    Walks top-down with sorted directory and file listings in Unicode
+    code-point order without following symlinks. Rejects any symlink, NTFS
+    junction/reparse point, non-regular file (FIFO, socket, device), invalid
+    path segment (Windows reserved names, ADS, trailing dot/space), or
+    case-only collision.
+    """
+    root_resolved = _validate_root(root)
+    exclude_set = set(exclude)
+    collected: list[str] = []
+    seen_casefold: dict[str, str] = {}
+
+    for dirpath, dirnames, filenames in os.walk(
+        root_resolved, topdown=True, followlinks=False
+    ):
+        current_dir = Path(dirpath)
+        rel_dir = current_dir.relative_to(root_resolved)
+        dirnames.sort()
+        filenames.sort()
+
+        for dirname in dirnames:
+            child_dir = current_dir / dirname
+            rel_child = (
+                dirname if rel_dir == Path(".") else f"{rel_dir.as_posix()}/{dirname}"
+            )
+            if _is_symlink_or_junction(child_dir):
+                raise PathEscapeError(
+                    f"Symlink or junction is not permitted in bundle walk: {rel_child!r}"
+                )
+            _validate_relative_path_string(rel_child, label="directory path")
+
+        for filename in filenames:
+            child_file = current_dir / filename
+            rel_file = (
+                filename if rel_dir == Path(".") else f"{rel_dir.as_posix()}/{filename}"
+            )
+            if _is_symlink_or_junction(child_file):
+                raise PathEscapeError(
+                    f"Symlink or junction is not permitted in bundle walk: {rel_file!r}"
+                )
+            _validate_relative_path_string(rel_file, label="path")
+            if rel_file in exclude_set:
+                continue
+
+            st = os.lstat(child_file)
+            if not stat.S_ISREG(st.st_mode):
+                raise ManifestError(
+                    f"Tracked artifact is not a regular file: {rel_file!r}"
+                )
+
+            folded = rel_file.casefold()
+            if folded in seen_casefold:
+                raise CaseMismatchError(
+                    f"Case-colliding path in bundle walk: {rel_file!r} "
+                    f"collides with {seen_casefold[folded]!r}"
+                )
+            seen_casefold[folded] = rel_file
+            collected.append(rel_file)
+
+    collected.sort()
+    return collected
+
+
+def _make_deterministic_zip_info(arcname: str) -> zipfile.ZipInfo:
+    """Build a :class:`zipfile.ZipInfo` stripped of platform and mtime metadata."""
+    info = zipfile.ZipInfo(filename=arcname, date_time=DETERMINISTIC_ZIP_DATE_TIME)
+    info.compress_type = DETERMINISTIC_ZIP_COMPRESSION
+    info.comment = b""
+    info.extra = b""
+    info.create_system = DETERMINISTIC_ZIP_CREATE_SYSTEM
+    info.create_version = DETERMINISTIC_ZIP_VERSION
+    info.extract_version = DETERMINISTIC_ZIP_VERSION
+    info.reserved = 0
+    info.flag_bits = 0
+    info.volume = 0
+    info.internal_attr = 0
+    info.external_attr = DETERMINISTIC_ZIP_EXTERNAL_ATTR
+    return info
+
+
+def pack_bundle(
+    root: str | Path,
+    out_path: str | Path,
+    paths: Sequence[str | Path] | None = None,
+    *,
+    manifest_path: str = DEFAULT_MANIFEST_FILENAME,
+    hash_normalization: str = DEFAULT_NORMALIZATION,
+) -> PackResult:
+    """Pack bundle files and a canonical schema v1 manifest into a deterministic zip.
+
+    When ``paths`` is ``None`` or empty, walks ``root`` deterministically via
+    :func:`walk_bundle_files` (excluding an existing ``manifest_path`` so the
+    generated canonical manifest replaces it). When ``paths`` is supplied,
+    validates and sorts them in Unicode code-point POSIX order and rejects
+    duplicates, case collisions, self-inclusion, path escapes, and any
+    symlinks/NTFS junctions.
+
+    Every archive member (evidence files and manifest alike) is written in
+    strict lexicographic POSIX path order with fixed timestamp
+    ``(1980, 1, 1, 0, 0, 0)``, ``create_system = 3`` (Unix), normalized
+    permissions ``0o100644 << 16``, ``ZIP_DEFLATED`` level ``9``, and empty
+    extra fields/comments/UID/GID.
+
+    The output archive path MUST NOT reside inside ``root``.
+    """
+    if paths is not None and isinstance(paths, (str, bytes)):
+        raise TypeError("paths must be a sequence of relative paths, not str or bytes")
+
+    root_resolved = _validate_root(root)
+    normalization = _validate_normalization(hash_normalization)
+    _validate_relative_path_string(manifest_path, label="manifest path")
+
+    out_target = Path(out_path)
+    out_resolved = out_target.resolve(strict=False)
+    if out_resolved == root_resolved or out_resolved.is_relative_to(root_resolved):
+        raise PathEscapeError(
+            f"Archive output path cannot be inside bundle root: {out_path}"
+        )
+    if out_resolved.exists() and out_resolved.is_dir():
+        raise IsADirectoryError(f"Archive output path is a directory: {out_path}")
+
+    manifest_target = _resolve_safe_path(
+        root_resolved,
+        manifest_path,
+        must_exist=False,
+        reject_symlinks=True,
+        label="manifest path",
+    )
+
+    if paths is None or len(paths) == 0:
+        rel_paths = walk_bundle_files(root_resolved, exclude=(manifest_path,))
+    else:
+        rel_paths = [_coerce_input_path(item) for item in paths]
+
+    if not rel_paths:
+        raise ManifestError("No regular files found to pack under bundle root")
+
+    seen_paths: set[str] = set()
+    seen_casefold: dict[str, str] = {manifest_path.casefold(): manifest_path}
+    file_records: list[tuple[str, bytes, str, int]] = []
+
+    for rel in rel_paths:
+        if rel in seen_paths:
+            raise ManifestError(f"Duplicate path in pack input: {rel!r}")
+        folded = rel.casefold()
+        if rel == manifest_path:
+            raise PathEscapeError(f"Manifest cannot include itself: {rel!r}")
+        if folded in seen_casefold:
+            raise CaseMismatchError(
+                f"Case-colliding path in pack input: {rel!r} "
+                f"collides with {seen_casefold[folded]!r}"
+            )
+        seen_paths.add(rel)
+        seen_casefold[folded] = rel
+
+        target = _resolve_safe_path(
+            root_resolved, rel, must_exist=True, reject_symlinks=True
+        )
+        if target == manifest_target:
+            raise PathEscapeError(f"Manifest cannot include itself: {rel!r}")
+
+        st = os.lstat(target)
+        if not stat.S_ISREG(st.st_mode):
+            raise ManifestError(f"Tracked artifact is not a regular file: {rel!r}")
+
+        raw_bytes = target.read_bytes()
+        hashed_bytes = normalized_bytes(raw_bytes, normalization)
+        digest = hashlib.sha256(hashed_bytes).hexdigest()
+        file_records.append((rel, raw_bytes, digest, len(hashed_bytes)))
+
+    file_records.sort(key=lambda rec: rec[0])
+
+    manifest_payload: dict[str, Any] = {
+        "manifest_version": MANIFEST_SCHEMA_VERSION_V1,
+        "hash_algorithm": HASH_ALGORITHM_SHA256,
+        "hash_normalization": normalization,
+        "files": [
+            {"path": rel, "sha256": digest, "size": size}
+            for rel, _raw, digest, size in file_records
+        ],
+    }
+    manifest_bytes = serialize_manifest(manifest_payload).encode("utf-8")
+
+    member_map: dict[str, bytes] = {manifest_path: manifest_bytes}
+    for rel, raw_bytes, _digest, _size in file_records:
+        member_map[rel] = raw_bytes
+    sorted_members = sorted(member_map.keys())
+
+    out_resolved.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=out_resolved.parent,
+            prefix=".tmp-koality-pack-",
+            suffix=".zip",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            with zipfile.ZipFile(
+                tmp_file,
+                mode="w",
+                compression=DETERMINISTIC_ZIP_COMPRESSION,
+                compresslevel=DETERMINISTIC_ZIP_COMPRESSLEVEL,
+                allowZip64=True,
+                strict_timestamps=True,
+            ) as zf:
+                zf.comment = b""
+                for arcname in sorted_members:
+                    zinfo = _make_deterministic_zip_info(arcname)
+                    zf.writestr(
+                        zinfo,
+                        member_map[arcname],
+                        compress_type=DETERMINISTIC_ZIP_COMPRESSION,
+                        compresslevel=DETERMINISTIC_ZIP_COMPRESSLEVEL,
+                    )
+        archive_bytes = tmp_path.read_bytes()
+        archive_sha256 = hashlib.sha256(archive_bytes).hexdigest()
+        archive_size = len(archive_bytes)
+        os.replace(tmp_path, out_resolved)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    return PackResult(
+        archive_path=out_resolved,
+        manifest_path=manifest_path,
+        file_count=len(file_records),
+        member_count=len(sorted_members),
+        archive_sha256=archive_sha256,
+        archive_size=archive_size,
+        hash_normalization=normalization,
+    )
+
+
+def verify_packed_bundle(
+    archive_path: str | Path,
+    manifest_path: str = DEFAULT_MANIFEST_FILENAME,
+) -> dict[str, Any]:
+    """Safely unpack ``archive_path`` into a temp directory and verify its manifest.
+
+    Validates archive member safety before extraction (rejecting duplicate or
+    case-colliding members, symlink entries, absolute paths, traversal segments,
+    Windows reserved names, ADS, and trailing dots/spaces) and runs
+    :func:`verify_bundle_report` on the unpacked directory.
+    """
+    _validate_relative_path_string(manifest_path, label="manifest path")
+    archive = Path(archive_path)
+    if not archive.exists():
+        raise FileNotFoundError(f"Archive file does not exist: {archive_path}")
+    if not archive.is_file():
+        raise IsADirectoryError(f"Archive path is not a regular file: {archive_path}")
+
+    with zipfile.ZipFile(archive, mode="r") as zf:
+        infos = zf.infolist()
+        seen_names: set[str] = set()
+        seen_casefold: dict[str, str] = {}
+        has_manifest = False
+
+        for info in infos:
+            name = info.filename
+            _validate_relative_path_string(name, label="archive member")
+            if name in seen_names:
+                raise MalformedManifestError(f"Duplicate archive member: {name!r}")
+            folded = name.casefold()
+            if folded in seen_casefold:
+                raise CaseMismatchError(
+                    f"Case-colliding archive member: {name!r} "
+                    f"collides with {seen_casefold[folded]!r}"
+                )
+            seen_names.add(name)
+            seen_casefold[folded] = name
+
+            file_mode = info.external_attr >> 16
+            file_type = stat.S_IFMT(file_mode)
+            if file_type not in (0, stat.S_IFREG):
+                raise PathEscapeError(
+                    f"Non-regular archive member is not permitted: {name!r}"
+                )
+            if name == manifest_path:
+                has_manifest = True
+
+        if not has_manifest:
+            raise FileNotFoundError(
+                f"Manifest member {manifest_path!r} not found in archive: {archive_path}"
+            )
+
+        with tempfile.TemporaryDirectory(prefix="koality-verify-") as tmp_dir:
+            tmp_root = Path(tmp_dir).resolve(strict=True)
+            for info in infos:
+                dest = _resolve_safe_path(
+                    tmp_root,
+                    info.filename,
+                    must_exist=False,
+                    reject_symlinks=True,
+                    label="archive member",
+                )
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(zf.read(info))
+
+            return verify_bundle_report(
+                tmp_root, manifest_path, fmt=MANIFEST_FORMAT_JSON
+            )
