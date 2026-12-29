@@ -278,10 +278,26 @@ Every archive member (evidence files and manifest alike) is written with fixed m
 | Compression method / level | `ZIP_DEFLATED`, level `9` |
 | `extra` / member `comment` / archive `comment` | `b""` (empty; no UID/GID/timestamp extra fields) |
 
+### Exit Codes (`pack` subcommand)
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Archive written successfully (summary line with SHA-256 and byte length emitted to stdout as UTF-8 LF). |
+| `1` | Usage or environment error (invalid CLI args, missing/invalid root, empty explicit path list, `--out` inside `--root` or symlink/junction, invalid path, symlink/junction/non-regular file, I/O error). |
+
 ### Safety & Normalization Rules
 
 - Symlinks, NTFS junctions / reparse points, and non-regular files (FIFOs, sockets, devices) are rejected during both directory walks and explicit path resolution.
-- All [Path Rules](#path-rules) (no absolute paths, `..`/`.` traversal, backslashes, Windows drives, ADS/colons, reserved names, trailing dots/spaces, duplicate paths, or case-only collisions) are enforced before any archive is written.
+- `os.walk` errors propagate immediately (`onerror` re-raises) so unreadable directories fail closed.
+- All [Path Rules](#path-rules) (no absolute paths, `..`/`.` traversal, backslashes, Windows drives, ADS/colons, reserved names, trailing dots/spaces, duplicate paths, directory-prefix case collisions such as `Dir/x.txt` vs `dir/y.txt`, or file-vs-directory collisions such as `sub` vs `sub/child.txt`) are enforced before any archive is written.
+- Directory entries ending in `/` and MS-DOS directory entries (`external_attr & 0x10` when POSIX `S_IFMT == 0`) are rejected during archive verification.
+- Passing an explicit empty `paths=[]` list to `pack_bundle()` raises `ManifestError`; omit `paths` (`None`) to auto-walk `--root`.
+- `--out` is checked against `--root` both lexically (`os.path.abspath`) and after resolution, and symlink/junction output paths are rejected.
+- File hashing and zip writing stream in fixed 64 KiB chunks so large bundles do not load all file contents into memory.
 - Raw file bytes are stored unmodified inside the archive. When `--normalization` is set to `CRLF and CR line endings normalized to LF before hashing`, only the manifest's `size` and `sha256` use the normalized byte stream; unpacking and verifying with `verify` recomputes digests under that declared mode.
 - The archive is written to a sibling temp file and atomically moved into place with `os.replace()` only after all entries succeed.
-- `verify_packed_bundle(archive_path, manifest_path="evidence-manifest.json")` rejects duplicate, case-colliding, unsafe, or non-regular/symlink archive members before extracting into a temporary directory and running `verify_bundle_report()`.
+- `verify_packed_bundle(archive_path, manifest_path="evidence-manifest.json", *, max_members=10_000, max_member_bytes=256 MiB, max_total_bytes=1 GiB)`:
+  - Rejects duplicate, case-colliding, directory-prefix-colliding, file-vs-directory-colliding, unsafe, directory, MS-DOS directory, or non-regular/symlink archive members.
+  - Enforces streaming decompression caps against actual decompressed byte counts (never trusting `ZipInfo.file_size`).
+  - Parses and validates the manifest **before** extracting other members and rejects any unlisted extra archive member not declared in the manifest.
+- **Cross-`zlib` determinism note:** `pack` fixes `ZIP_DEFLATED` level `9`, `create_system = 3`, timestamps, permissions, and empty extra fields/comments. Byte-for-byte archive identity across platforms holds when both hosts use matching `zlib` deflate output (verified in CI on `ubuntu-latest` and `windows-latest`). Major `zlib` implementation forks (e.g., zlib-ng vs stock zlib) can emit distinct valid deflate byte streams for identical input; the inner schema v1 `evidence-manifest.json` bytes remain identical regardless of `zlib` version.

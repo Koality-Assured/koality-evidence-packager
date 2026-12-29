@@ -69,6 +69,12 @@ DETERMINISTIC_ZIP_COMPRESSION = zipfile.ZIP_DEFLATED
 DETERMINISTIC_ZIP_COMPRESSLEVEL = 9
 DETERMINISTIC_ZIP_VERSION = 20
 
+DEFAULT_MAX_ARCHIVE_MEMBERS = 10_000
+DEFAULT_MAX_MEMBER_BYTES = 256 * 1024 * 1024  # 256 MiB
+DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024  # 1 GiB
+_STREAM_CHUNK_SIZE = 65_536  # 64 KiB
+_DOS_DIR_ATTR = 0x10
+
 _V0_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {"hash_algorithm", "hash_normalization", "files"}
 )
@@ -1334,6 +1340,222 @@ def verify_bundle_report(
     }
 
 
+class _PathTreeTracker:
+    """Detect duplicates, case collisions, and file-vs-dir prefix conflicts."""
+
+    def __init__(self, *, context: str) -> None:
+        self._context = context
+        self._exact_files: set[str] = set()
+        self._folded_files: dict[str, str] = {}
+        self._folded_dirs: dict[str, tuple[str, str]] = {}
+
+    def add_dir(self, rel_dir: str) -> None:
+        segments = rel_dir.split("/")
+        for depth in range(1, len(segments) + 1):
+            exact_prefix = "/".join(segments[:depth])
+            folded_prefix = exact_prefix.casefold()
+            if folded_prefix in self._folded_files:
+                existing = self._folded_files[folded_prefix]
+                raise PathEscapeError(
+                    f"File-vs-directory path collision in {self._context}: "
+                    f"{rel_dir!r} conflicts with file {existing!r}"
+                )
+            if folded_prefix in self._folded_dirs:
+                existing_exact, existing_full = self._folded_dirs[folded_prefix]
+                if existing_exact != exact_prefix:
+                    raise CaseMismatchError(
+                        f"Directory-prefix case collision in {self._context}: "
+                        f"{rel_dir!r} ({exact_prefix!r}) collides with "
+                        f"{existing_full!r} ({existing_exact!r})"
+                    )
+            else:
+                self._folded_dirs[folded_prefix] = (exact_prefix, rel_dir)
+
+    def add_file(
+        self, rel: str, *, duplicate_error: type[ManifestError] = ManifestError
+    ) -> None:
+        if rel in self._exact_files:
+            raise duplicate_error(f"Duplicate path in {self._context}: {rel!r}")
+
+        segments = rel.split("/")
+        for depth in range(1, len(segments)):
+            exact_prefix = "/".join(segments[:depth])
+            folded_prefix = exact_prefix.casefold()
+            if folded_prefix in self._folded_files:
+                existing = self._folded_files[folded_prefix]
+                raise PathEscapeError(
+                    f"File-vs-directory path collision in {self._context}: "
+                    f"{rel!r} conflicts with file {existing!r}"
+                )
+            if folded_prefix in self._folded_dirs:
+                existing_exact, existing_full = self._folded_dirs[folded_prefix]
+                if existing_exact != exact_prefix:
+                    raise CaseMismatchError(
+                        f"Directory-prefix case collision in {self._context}: "
+                        f"{rel!r} ({exact_prefix!r}) collides with "
+                        f"{existing_full!r} ({existing_exact!r})"
+                    )
+            else:
+                self._folded_dirs[folded_prefix] = (exact_prefix, rel)
+
+        folded_leaf = rel.casefold()
+        if folded_leaf in self._folded_dirs:
+            _existing_exact, existing_full = self._folded_dirs[folded_leaf]
+            raise PathEscapeError(
+                f"File-vs-directory path collision in {self._context}: "
+                f"{rel!r} conflicts with directory used by {existing_full!r}"
+            )
+        if folded_leaf in self._folded_files:
+            existing = self._folded_files[folded_leaf]
+            raise CaseMismatchError(
+                f"Case-colliding path in {self._context}: "
+                f"{rel!r} collides with {existing!r}"
+            )
+
+        self._exact_files.add(rel)
+        self._folded_files[folded_leaf] = rel
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    """Propagate ``os.walk`` errors so unreadable directories fail closed."""
+    raise exc
+
+
+def _hash_file_streaming(target: Path, normalization: str) -> tuple[str, int, int]:
+    """Compute ``(sha256_hex, hashed_size, raw_size)`` using fixed-size chunk reads."""
+    hasher = hashlib.sha256()
+    hashed_size = 0
+    raw_size = 0
+    pending_cr = False
+
+    with target.open("rb") as fh:
+        while True:
+            chunk = fh.read(_STREAM_CHUNK_SIZE)
+            if not chunk:
+                break
+            raw_size += len(chunk)
+            if normalization == NORMALIZATION_CRLF_TO_LF:
+                if pending_cr:
+                    chunk = b"\r" + chunk
+                    pending_cr = False
+                if chunk.endswith(b"\r"):
+                    pending_cr = True
+                    chunk = chunk[:-1]
+                chunk = normalized_bytes(chunk, normalization)
+            hasher.update(chunk)
+            hashed_size += len(chunk)
+
+    if pending_cr:
+        hasher.update(b"\n")
+        hashed_size += 1
+
+    return hasher.hexdigest(), hashed_size, raw_size
+
+
+def _hash_archive_streaming(archive_path: Path) -> tuple[str, int]:
+    """Compute ``(sha256_hex, byte_length)`` of ``archive_path`` via chunked reads."""
+    hasher = hashlib.sha256()
+    total_size = 0
+    with archive_path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_STREAM_CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+            total_size += len(chunk)
+    return hasher.hexdigest(), total_size
+
+
+def _validate_archive_caps(
+    max_members: int,
+    max_member_bytes: int,
+    max_total_bytes: int,
+) -> None:
+    if type(max_members) is not int or max_members <= 0:
+        raise ValueError(f"max_members must be a positive integer, got {max_members!r}")
+    if type(max_member_bytes) is not int or max_member_bytes < 0:
+        raise ValueError(
+            f"max_member_bytes must be a non-negative integer, got {max_member_bytes!r}"
+        )
+    if type(max_total_bytes) is not int or max_total_bytes < 0:
+        raise ValueError(
+            f"max_total_bytes must be a non-negative integer, got {max_total_bytes!r}"
+        )
+
+
+def _read_zip_member_capped(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    *,
+    max_member_bytes: int,
+    total_remaining: int,
+) -> bytes:
+    """Read a zip member in chunks while enforcing byte caps on actual output."""
+    buf = bytearray()
+    member_bytes = 0
+    with zf.open(info, mode="r") as src:
+        while True:
+            member_remaining = max_member_bytes - member_bytes
+            total_rem = total_remaining - member_bytes
+            read_size = min(_STREAM_CHUNK_SIZE, member_remaining + 1, total_rem + 1)
+            chunk = src.read(read_size)
+            if not chunk:
+                break
+            member_bytes += len(chunk)
+            if member_bytes > max_member_bytes:
+                raise ManifestError(
+                    f"Archive member {info.filename!r} exceeds max_member_bytes "
+                    f"({max_member_bytes})"
+                )
+            if member_bytes > total_rem:
+                raise ManifestError(
+                    f"Archive extraction exceeds max_total_bytes while reading "
+                    f"{info.filename!r}"
+                )
+            buf.extend(chunk)
+    return bytes(buf)
+
+
+def _extract_zip_member_capped(
+    zf: zipfile.ZipFile,
+    info: zipfile.ZipInfo,
+    dest: Path,
+    *,
+    max_member_bytes: int,
+    max_total_bytes: int,
+    total_bytes_so_far: int,
+) -> int:
+    """Stream-extract a zip member to ``dest``, returning updated ``total_bytes``."""
+    member_bytes = 0
+    total_bytes = total_bytes_so_far
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with zf.open(info, mode="r") as src, dest.open("wb") as dst:
+        while True:
+            member_remaining = max_member_bytes - member_bytes
+            total_remaining = max_total_bytes - total_bytes
+            read_size = min(
+                _STREAM_CHUNK_SIZE, member_remaining + 1, total_remaining + 1
+            )
+            chunk = src.read(read_size)
+            if not chunk:
+                break
+            chunk_len = len(chunk)
+            member_bytes += chunk_len
+            total_bytes += chunk_len
+            if member_bytes > max_member_bytes:
+                raise ManifestError(
+                    f"Archive member {info.filename!r} exceeds max_member_bytes "
+                    f"({max_member_bytes})"
+                )
+            if total_bytes > max_total_bytes:
+                raise ManifestError(
+                    f"Archive extraction exceeds max_total_bytes ({max_total_bytes}) "
+                    f"while reading {info.filename!r}"
+                )
+            dst.write(chunk)
+    return total_bytes
+
+
 def walk_bundle_files(
     root: str | Path,
     *,
@@ -1342,18 +1564,20 @@ def walk_bundle_files(
     """Deterministically walk ``root`` and return sorted POSIX relative file paths.
 
     Walks top-down with sorted directory and file listings in Unicode
-    code-point order without following symlinks. Rejects any symlink, NTFS
-    junction/reparse point, non-regular file (FIFO, socket, device), invalid
-    path segment (Windows reserved names, ADS, trailing dot/space), or
-    case-only collision.
+    code-point order without following symlinks. Propagates ``os.walk``
+    ``OSError`` failures instead of silently skipping unreadable directories.
+    Rejects any symlink, NTFS junction/reparse point, non-regular file (FIFO,
+    socket, device), invalid path segment (Windows reserved names, ADS,
+    trailing dot/space), directory-prefix case collision, or file-vs-directory
+    collision.
     """
     root_resolved = _validate_root(root)
     exclude_set = set(exclude)
     collected: list[str] = []
-    seen_casefold: dict[str, str] = {}
+    tracker = _PathTreeTracker(context="bundle walk")
 
     for dirpath, dirnames, filenames in os.walk(
-        root_resolved, topdown=True, followlinks=False
+        root_resolved, topdown=True, onerror=_raise_walk_error, followlinks=False
     ):
         current_dir = Path(dirpath)
         rel_dir = current_dir.relative_to(root_resolved)
@@ -1370,6 +1594,7 @@ def walk_bundle_files(
                     f"Symlink or junction is not permitted in bundle walk: {rel_child!r}"
                 )
             _validate_relative_path_string(rel_child, label="directory path")
+            tracker.add_dir(rel_child)
 
         for filename in filenames:
             child_file = current_dir / filename
@@ -1390,13 +1615,7 @@ def walk_bundle_files(
                     f"Tracked artifact is not a regular file: {rel_file!r}"
                 )
 
-            folded = rel_file.casefold()
-            if folded in seen_casefold:
-                raise CaseMismatchError(
-                    f"Case-colliding path in bundle walk: {rel_file!r} "
-                    f"collides with {seen_casefold[folded]!r}"
-                )
-            seen_casefold[folded] = rel_file
+            tracker.add_file(rel_file)
             collected.append(rel_file)
 
     collected.sort()
@@ -1430,31 +1649,47 @@ def pack_bundle(
 ) -> PackResult:
     """Pack bundle files and a canonical schema v1 manifest into a deterministic zip.
 
-    When ``paths`` is ``None`` or empty, walks ``root`` deterministically via
+    When ``paths`` is ``None``, walks ``root`` deterministically via
     :func:`walk_bundle_files` (excluding an existing ``manifest_path`` so the
-    generated canonical manifest replaces it). When ``paths`` is supplied,
-    validates and sorts them in Unicode code-point POSIX order and rejects
-    duplicates, case collisions, self-inclusion, path escapes, and any
-    symlinks/NTFS junctions.
+    generated canonical manifest replaces it). When ``paths`` is supplied, it
+    must be non-empty; entries are validated and sorted in Unicode code-point
+    POSIX order and duplicates, directory-prefix case collisions,
+    file-vs-directory collisions, self-inclusion, path escapes, and any
+    symlinks/NTFS junctions are rejected.
 
-    Every archive member (evidence files and manifest alike) is written in
-    strict lexicographic POSIX path order with fixed timestamp
-    ``(1980, 1, 1, 0, 0, 0)``, ``create_system = 3`` (Unix), normalized
-    permissions ``0o100644 << 16``, ``ZIP_DEFLATED`` level ``9``, and empty
-    extra fields/comments/UID/GID.
+    File hashing and archive writing stream in fixed 64 KiB chunks so large
+    evidence files do not amplify peak memory. Every archive member (evidence
+    files and manifest alike) is written in strict lexicographic POSIX path
+    order with fixed timestamp ``(1980, 1, 1, 0, 0, 0)``, ``create_system = 3``
+    (Unix), normalized permissions ``0o100644 << 16``, ``ZIP_DEFLATED`` level
+    ``9``, and empty extra fields/comments/UID/GID.
 
-    The output archive path MUST NOT reside inside ``root``.
+    The output archive path MUST NOT be a symlink/junction or reside inside
+    ``root`` (checked lexically and after resolution).
     """
     if paths is not None and isinstance(paths, (str, bytes)):
         raise TypeError("paths must be a sequence of relative paths, not str or bytes")
 
     root_resolved = _validate_root(root)
+    root_abs = Path(os.path.abspath(root))
     normalization = _validate_normalization(hash_normalization)
     _validate_relative_path_string(manifest_path, label="manifest path")
 
     out_target = Path(out_path)
+    if _is_symlink_or_junction(out_target):
+        raise PathEscapeError(
+            f"Archive output path cannot be a symlink or junction: {out_path}"
+        )
+    out_abs = Path(os.path.abspath(out_target))
     out_resolved = out_target.resolve(strict=False)
-    if out_resolved == root_resolved or out_resolved.is_relative_to(root_resolved):
+    if (
+        out_abs == root_resolved
+        or out_abs.is_relative_to(root_resolved)
+        or out_abs == root_abs
+        or out_abs.is_relative_to(root_abs)
+        or out_resolved == root_resolved
+        or out_resolved.is_relative_to(root_resolved)
+    ):
         raise PathEscapeError(
             f"Archive output path cannot be inside bundle root: {out_path}"
         )
@@ -1469,32 +1704,26 @@ def pack_bundle(
         label="manifest path",
     )
 
-    if paths is None or len(paths) == 0:
+    if paths is None:
         rel_paths = walk_bundle_files(root_resolved, exclude=(manifest_path,))
+        if not rel_paths:
+            raise ManifestError("No regular files found to pack under bundle root")
     else:
+        if len(paths) == 0:
+            raise ManifestError("paths must contain at least one file when provided")
         rel_paths = [_coerce_input_path(item) for item in paths]
 
-    if not rel_paths:
-        raise ManifestError("No regular files found to pack under bundle root")
-
-    seen_paths: set[str] = set()
-    seen_casefold: dict[str, str] = {manifest_path.casefold(): manifest_path}
-    file_records: list[tuple[str, bytes, str, int]] = []
+    tracker = _PathTreeTracker(context="pack input")
+    tracker.add_file(manifest_path)
 
     for rel in rel_paths:
-        if rel in seen_paths:
-            raise ManifestError(f"Duplicate path in pack input: {rel!r}")
-        folded = rel.casefold()
         if rel == manifest_path:
             raise PathEscapeError(f"Manifest cannot include itself: {rel!r}")
-        if folded in seen_casefold:
-            raise CaseMismatchError(
-                f"Case-colliding path in pack input: {rel!r} "
-                f"collides with {seen_casefold[folded]!r}"
-            )
-        seen_paths.add(rel)
-        seen_casefold[folded] = rel
+        _validate_relative_path_string(rel, label="path")
+        tracker.add_file(rel)
 
+    validated_targets: dict[str, Path] = {}
+    for rel in rel_paths:
         target = _resolve_safe_path(
             root_resolved, rel, must_exist=True, reject_symlinks=True
         )
@@ -1504,29 +1733,28 @@ def pack_bundle(
         st = os.lstat(target)
         if not stat.S_ISREG(st.st_mode):
             raise ManifestError(f"Tracked artifact is not a regular file: {rel!r}")
+        validated_targets[rel] = target
 
-        raw_bytes = target.read_bytes()
-        hashed_bytes = normalized_bytes(raw_bytes, normalization)
-        digest = hashlib.sha256(hashed_bytes).hexdigest()
-        file_records.append((rel, raw_bytes, digest, len(hashed_bytes)))
+    sorted_rel_paths = sorted(validated_targets.keys())
+    file_entries: list[dict[str, Any]] = []
+    expected_raw_sizes: dict[str, int] = {}
 
-    file_records.sort(key=lambda rec: rec[0])
+    for rel in sorted_rel_paths:
+        digest, hashed_size, raw_size = _hash_file_streaming(
+            validated_targets[rel], normalization
+        )
+        expected_raw_sizes[rel] = raw_size
+        file_entries.append({"path": rel, "sha256": digest, "size": hashed_size})
 
     manifest_payload: dict[str, Any] = {
         "manifest_version": MANIFEST_SCHEMA_VERSION_V1,
         "hash_algorithm": HASH_ALGORITHM_SHA256,
         "hash_normalization": normalization,
-        "files": [
-            {"path": rel, "sha256": digest, "size": size}
-            for rel, _raw, digest, size in file_records
-        ],
+        "files": file_entries,
     }
     manifest_bytes = serialize_manifest(manifest_payload).encode("utf-8")
 
-    member_map: dict[str, bytes] = {manifest_path: manifest_bytes}
-    for rel, raw_bytes, _digest, _size in file_records:
-        member_map[rel] = raw_bytes
-    sorted_members = sorted(member_map.keys())
+    sorted_members = sorted([manifest_path, *sorted_rel_paths])
 
     out_resolved.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -1549,15 +1777,28 @@ def pack_bundle(
                 zf.comment = b""
                 for arcname in sorted_members:
                     zinfo = _make_deterministic_zip_info(arcname)
-                    zf.writestr(
-                        zinfo,
-                        member_map[arcname],
-                        compress_type=DETERMINISTIC_ZIP_COMPRESSION,
-                        compresslevel=DETERMINISTIC_ZIP_COMPRESSLEVEL,
-                    )
-        archive_bytes = tmp_path.read_bytes()
-        archive_sha256 = hashlib.sha256(archive_bytes).hexdigest()
-        archive_size = len(archive_bytes)
+                    if arcname == manifest_path:
+                        with zf.open(zinfo, mode="w") as dst:
+                            dst.write(manifest_bytes)
+                    else:
+                        written = 0
+                        with (
+                            validated_targets[arcname].open("rb") as src,
+                            zf.open(zinfo, mode="w") as dst,
+                        ):
+                            while True:
+                                chunk = src.read(_STREAM_CHUNK_SIZE)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                dst.write(chunk)
+                        if written != expected_raw_sizes[arcname]:
+                            raise ManifestError(
+                                f"File size changed while packing {arcname!r}: "
+                                f"hashed {expected_raw_sizes[arcname]} bytes, "
+                                f"packed {written} bytes"
+                            )
+        archive_sha256, archive_size = _hash_archive_streaming(tmp_path)
         os.replace(tmp_path, out_resolved)
         tmp_path = None
     finally:
@@ -1570,7 +1811,7 @@ def pack_bundle(
     return PackResult(
         archive_path=out_resolved,
         manifest_path=manifest_path,
-        file_count=len(file_records),
+        file_count=len(sorted_rel_paths),
         member_count=len(sorted_members),
         archive_sha256=archive_sha256,
         archive_size=archive_size,
@@ -1581,14 +1822,26 @@ def pack_bundle(
 def verify_packed_bundle(
     archive_path: str | Path,
     manifest_path: str = DEFAULT_MANIFEST_FILENAME,
+    *,
+    max_members: int = DEFAULT_MAX_ARCHIVE_MEMBERS,
+    max_member_bytes: int = DEFAULT_MAX_MEMBER_BYTES,
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES,
 ) -> dict[str, Any]:
     """Safely unpack ``archive_path`` into a temp directory and verify its manifest.
 
-    Validates archive member safety before extraction (rejecting duplicate or
-    case-colliding members, symlink entries, absolute paths, traversal segments,
-    Windows reserved names, ADS, and trailing dots/spaces) and runs
-    :func:`verify_bundle_report` on the unpacked directory.
+    Enforces zip-bomb streaming decompression caps (``max_members``,
+    ``max_member_bytes``, ``max_total_bytes``) counted against actual
+    decompressed bytes rather than header metadata. Validates archive member
+    safety before extraction (rejecting duplicate or case-colliding members,
+    directory-prefix case collisions, file-vs-directory collisions, symlink or
+    non-regular entries including MS-DOS directory attributes, absolute paths,
+    traversal segments, Windows reserved names, ADS, and trailing dots/spaces).
+
+    Parses and validates the manifest **before** extracting other archive
+    members and rejects any unlisted extra archive member not declared in the
+    manifest. Returns the standard :func:`verify_bundle_report` dictionary.
     """
+    _validate_archive_caps(max_members, max_member_bytes, max_total_bytes)
     _validate_relative_path_string(manifest_path, label="manifest path")
     archive = Path(archive_path)
     if not archive.exists():
@@ -1598,23 +1851,19 @@ def verify_packed_bundle(
 
     with zipfile.ZipFile(archive, mode="r") as zf:
         infos = zf.infolist()
-        seen_names: set[str] = set()
-        seen_casefold: dict[str, str] = {}
-        has_manifest = False
+        if len(infos) > max_members:
+            raise ManifestError(
+                f"Archive contains {len(infos)} members, exceeding max_members "
+                f"({max_members})"
+            )
+
+        tracker = _PathTreeTracker(context="archive")
+        info_by_name: dict[str, zipfile.ZipInfo] = {}
 
         for info in infos:
             name = info.filename
             _validate_relative_path_string(name, label="archive member")
-            if name in seen_names:
-                raise MalformedManifestError(f"Duplicate archive member: {name!r}")
-            folded = name.casefold()
-            if folded in seen_casefold:
-                raise CaseMismatchError(
-                    f"Case-colliding archive member: {name!r} "
-                    f"collides with {seen_casefold[folded]!r}"
-                )
-            seen_names.add(name)
-            seen_casefold[folded] = name
+            tracker.add_file(name, duplicate_error=MalformedManifestError)
 
             file_mode = info.external_attr >> 16
             file_type = stat.S_IFMT(file_mode)
@@ -1622,26 +1871,69 @@ def verify_packed_bundle(
                 raise PathEscapeError(
                     f"Non-regular archive member is not permitted: {name!r}"
                 )
-            if name == manifest_path:
-                has_manifest = True
+            if file_type == 0 and (info.external_attr & _DOS_DIR_ATTR):
+                raise PathEscapeError(
+                    f"Directory archive member is not permitted: {name!r}"
+                )
+            info_by_name[name] = info
 
-        if not has_manifest:
+        if manifest_path not in info_by_name:
             raise FileNotFoundError(
                 f"Manifest member {manifest_path!r} not found in archive: {archive_path}"
             )
 
         with tempfile.TemporaryDirectory(prefix="koality-verify-") as tmp_dir:
             tmp_root = Path(tmp_dir).resolve(strict=True)
-            for info in infos:
+            total_bytes = 0
+
+            manifest_info = info_by_name[manifest_path]
+            manifest_bytes = _read_zip_member_capped(
+                zf,
+                manifest_info,
+                max_member_bytes=max_member_bytes,
+                total_remaining=max_total_bytes - total_bytes,
+            )
+            total_bytes += len(manifest_bytes)
+
+            manifest_dest = _resolve_safe_path(
+                tmp_root,
+                manifest_path,
+                must_exist=False,
+                reject_symlinks=True,
+                label="archive member",
+            )
+            manifest_dest.parent.mkdir(parents=True, exist_ok=True)
+            manifest_dest.write_bytes(manifest_bytes)
+
+            _schema_version, _algorithm, _normalization, entries = (
+                _parse_and_validate_json_manifest(manifest_dest, wrap_io_error=False)
+            )
+            declared_paths = {item["path"] for item in entries}
+            non_manifest_members = set(info_by_name.keys()) - {manifest_path}
+            extra_members = sorted(non_manifest_members - declared_paths)
+            if extra_members:
+                raise MalformedManifestError(
+                    f"Unlisted extra archive member(s) not declared in manifest: "
+                    f"{extra_members!r}"
+                )
+
+            for name in sorted(non_manifest_members):
+                info = info_by_name[name]
                 dest = _resolve_safe_path(
                     tmp_root,
-                    info.filename,
+                    name,
                     must_exist=False,
                     reject_symlinks=True,
                     label="archive member",
                 )
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                dest.write_bytes(zf.read(info))
+                total_bytes = _extract_zip_member_capped(
+                    zf,
+                    info,
+                    dest,
+                    max_member_bytes=max_member_bytes,
+                    max_total_bytes=max_total_bytes,
+                    total_bytes_so_far=total_bytes,
+                )
 
             return verify_bundle_report(
                 tmp_root, manifest_path, fmt=MANIFEST_FORMAT_JSON

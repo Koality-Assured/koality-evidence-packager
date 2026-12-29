@@ -11,10 +11,12 @@ permissions:
 
 jobs:
   test:
-    name: Test & Lint
-    runs-on: ubuntu-latest
+    name: Test & Lint (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13"]
 
     steps:
@@ -41,6 +43,124 @@ jobs:
 
       - name: Run pip-audit
         run: pip-audit
+
+  determinism:
+    name: Determinism (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install package
+        run: pip install -e .
+
+      - name: Pack synthetic fixture twice and record SHA-256
+        shell: bash
+        run: |
+          python - <<'PYEOF'
+          import json
+          import os
+          import pathlib
+          import tempfile
+          import zlib
+
+          from evidence_packager import pack_bundle, verify_packed_bundle
+
+          art = pathlib.Path("determinism-out")
+          art.mkdir(parents=True, exist_ok=True)
+          with tempfile.TemporaryDirectory() as td:
+              root = pathlib.Path(td) / "bundle"
+              files = {
+                  "z.json": b'{"ok": true}\n',
+                  "crlf.txt": b"line1\r\nline2\r\n",
+                  "empty.txt": b"",
+                  "a/nested.bin": b"\x00\x01\x02\x03\xff",
+                  "sub/caf\u00e9.txt": b"coffee\n",
+              }
+              mtime = 1600000000.0 if os.name == "nt" else 1750000000.0
+              for rel, data in files.items():
+                  p = root / rel
+                  p.parent.mkdir(parents=True, exist_ok=True)
+                  p.write_bytes(data)
+                  os.utime(p, (mtime, mtime))
+
+              zip_walk = art / "bundle.zip"
+              zip_rev = pathlib.Path(td) / "rev.zip"
+              r_walk = pack_bundle(root, zip_walk)
+              r_rev = pack_bundle(root, zip_rev, list(reversed(list(files.keys()))))
+              assert r_walk.archive_sha256 == r_rev.archive_sha256
+              assert verify_packed_bundle(zip_walk)["status"] == "verified"
+
+              (art / "bundle.sha256").write_bytes(
+                  (r_walk.archive_sha256 + "\n").encode("utf-8")
+              )
+              meta = {
+                  "os": os.name,
+                  "zlib_version": zlib.ZLIB_VERSION,
+                  "sha256": r_walk.archive_sha256,
+                  "size": r_walk.archive_size,
+              }
+              (art / "meta.json").write_bytes(
+                  (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+              )
+              print(json.dumps(meta))
+          PYEOF
+
+      - name: Upload determinism artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: determinism-${{ matrix.os }}
+          path: determinism-out/
+
+  determinism-compare:
+    name: Cross-Platform Determinism Compare
+    needs: determinism
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Linux artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: determinism-ubuntu-latest
+          path: compare/linux
+
+      - name: Download Windows artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: determinism-windows-latest
+          path: compare/windows
+
+      - name: Compare Linux and Windows archive SHA-256 and bytes
+        shell: bash
+        run: |
+          python - <<'PYEOF'
+          import json
+          import pathlib
+          import sys
+
+          l_meta = json.loads(
+              pathlib.Path("compare/linux/meta.json").read_text(encoding="utf-8")
+          )
+          w_meta = json.loads(
+              pathlib.Path("compare/windows/meta.json").read_text(encoding="utf-8")
+          )
+          l_bytes = pathlib.Path("compare/linux/bundle.zip").read_bytes()
+          w_bytes = pathlib.Path("compare/windows/bundle.zip").read_bytes()
+          print("linux:  ", l_meta)
+          print("windows:", w_meta)
+          if l_meta["sha256"] != w_meta["sha256"] or l_bytes != w_bytes:
+              print("MISMATCH between Linux and Windows packed archives!", file=sys.stderr)
+              sys.exit(1)
+          print("PASS: Linux and Windows produced byte-identical bundle.zip:", l_meta["sha256"])
+          PYEOF
 
   codeql:
     name: CodeQL

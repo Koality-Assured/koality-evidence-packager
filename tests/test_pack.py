@@ -85,6 +85,7 @@ class TestWalkBundleFiles:
             def _fake_walk(
                 top: Path | str,
                 topdown: bool = True,
+                onerror: object = None,
                 followlinks: bool = False,
                 _name: str = bad_name,
             ):
@@ -492,7 +493,7 @@ class TestDeterministicPack:
             zf.writestr("a.txt", b"one")
             with pytest.warns(UserWarning, match="Duplicate name"):
                 zf.writestr("a.txt", b"two")
-        with pytest.raises(MalformedManifestError, match="Duplicate archive member"):
+        with pytest.raises(MalformedManifestError, match="Duplicate path in archive"):
             verify_packed_bundle(dupzip)
 
         # Missing manifest rejected.
@@ -501,3 +502,239 @@ class TestDeterministicPack:
             zf.writestr("a.txt", b"one")
         with pytest.raises(FileNotFoundError, match="not found in archive"):
             verify_packed_bundle(nomanifest)
+
+    def test_verify_packed_bundle_rejects_unlisted_extra_member_and_dos_dir(
+        self, tmp_path: Path
+    ) -> None:
+        bundle = tmp_path / "bundle"
+        _write_bytes(bundle / "a.txt", b"alpha")
+        archive = tmp_path / "good.zip"
+        pack_bundle(bundle, archive)
+
+        # Unlisted extra archive member injected alongside valid manifest.
+        extra_zip = tmp_path / "extra.zip"
+        with (
+            zipfile.ZipFile(archive, "r") as zin,
+            zipfile.ZipFile(extra_zip, "w") as zout,
+        ):
+            for info in zin.infolist():
+                zout.writestr(info, zin.read(info))
+            zout.writestr("unlisted-payload.txt", b"injected")
+        with pytest.raises(MalformedManifestError, match="Unlisted extra archive"):
+            verify_packed_bundle(extra_zip)
+
+        # MS-DOS directory attribute (0x10) with zero POSIX file type and no trailing '/'.
+        dos_dir_zip = tmp_path / "dosdir.zip"
+        with zipfile.ZipFile(dos_dir_zip, "w") as zf:
+            info = zipfile.ZipInfo("sneaky_dir")
+            info.create_system = 0
+            info.external_attr = 0x10
+            zf.writestr(info, b"")
+        with pytest.raises(PathEscapeError, match="Directory archive member"):
+            verify_packed_bundle(dos_dir_zip)
+
+        # Trailing slash directory entry rejected.
+        slash_dir_zip = tmp_path / "slashdir.zip"
+        with zipfile.ZipFile(slash_dir_zip, "w") as zf:
+            zf.writestr("subdir/", b"")
+        with pytest.raises(PathEscapeError):
+            verify_packed_bundle(slash_dir_zip)
+
+    def test_verify_packed_bundle_enforces_streaming_caps_and_spoofed_header(
+        self, tmp_path: Path
+    ) -> None:
+        import struct
+
+        bundle = tmp_path / "bundle"
+        payload = b"A" * (128 * 1024)  # 128 KiB highly compressible payload
+        _write_bytes(bundle / "big.txt", payload)
+        _write_bytes(bundle / "small.txt", b"tiny")
+        archive = tmp_path / "capped.zip"
+        pack_bundle(bundle, archive)
+
+        # Member count cap.
+        with pytest.raises(ManifestError, match="exceeding max_members"):
+            verify_packed_bundle(archive, max_members=2)
+
+        # Per-member byte cap (honest header).
+        with pytest.raises(ManifestError, match="exceeds max_member_bytes"):
+            verify_packed_bundle(archive, max_member_bytes=1024)
+
+        # Total extracted byte cap.
+        with pytest.raises(ManifestError, match="exceeds max_total_bytes"):
+            verify_packed_bundle(
+                archive, max_member_bytes=200_000, max_total_bytes=1024
+            )
+
+        # Invalid cap parameters rejected.
+        for kwargs in (
+            {"max_members": 0},
+            {"max_members": True},
+            {"max_member_bytes": -1},
+            {"max_total_bytes": False},
+        ):
+            with pytest.raises(ValueError):
+                verify_packed_bundle(archive, **kwargs)  # type: ignore[arg-type]
+
+        # Spoofed central-directory AND local-header uncompressed size (set to 1 byte)
+        # must still fail closed before exceeding caps (CPython raises BadZipFile on
+        # CRC mismatch during the bounded chunk read).
+        orig_bytes = archive.read_bytes()
+        target_size = struct.pack("<I", len(payload))
+        assert orig_bytes.count(target_size) >= 2
+        spoofed_1 = orig_bytes.replace(target_size, struct.pack("<I", 1))
+        spoofed_1_zip = tmp_path / "spoofed_1.zip"
+        spoofed_1_zip.write_bytes(spoofed_1)
+        with pytest.raises((ManifestError, zipfile.BadZipFile)):
+            verify_packed_bundle(spoofed_1_zip, max_member_bytes=1024)
+
+        # Even if a decompressor stream ignores a spoofed header file_size=1 and
+        # yields full 64 KiB chunks, the live byte counter fails closed with ManifestError.
+        class _SpoofedStream:
+            def __init__(self, data: bytes) -> None:
+                self._pos = 0
+                self._data = data
+
+            def __enter__(self) -> _SpoofedStream:
+                return self
+
+            def __exit__(self, *exc: object) -> None:
+                return None
+
+            def read(self, n: int = -1) -> bytes:
+                if self._pos >= len(self._data):
+                    return b""
+                end = len(self._data) if n < 0 else self._pos + n
+                chunk = self._data[self._pos : end]
+                self._pos = end
+                return chunk
+
+        orig_open = zipfile.ZipFile.open
+
+        def _fake_open(self: zipfile.ZipFile, name, mode="r", *args, **kwargs):
+            info = name if isinstance(name, zipfile.ZipInfo) else self.getinfo(name)
+            if info.filename == "big.txt":
+                info.file_size = 1
+                return _SpoofedStream(payload)
+            return orig_open(self, name, mode, *args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(zipfile.ZipFile, "open", _fake_open)
+            with pytest.raises(ManifestError, match="exceeds max_member_bytes"):
+                verify_packed_bundle(archive, max_member_bytes=1024)
+
+    def test_verify_packed_bundle_rejects_malformed_manifest_before_extracting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bad_mf_zip = tmp_path / "bad_mf.zip"
+        with zipfile.ZipFile(bad_mf_zip, "w") as zf:
+            zf.writestr(DEFAULT_MANIFEST_FILENAME, b"{not json")
+            zf.writestr("payload.txt", b"should-not-extract")
+
+        opened: list[str] = []
+        orig_open = zipfile.ZipFile.open
+
+        def _spy_open(self: zipfile.ZipFile, name, mode="r", *args, **kwargs):
+            entry = name.filename if isinstance(name, zipfile.ZipInfo) else str(name)
+            opened.append(entry)
+            return orig_open(self, name, mode, *args, **kwargs)
+
+        monkeypatch.setattr(zipfile.ZipFile, "open", _spy_open)
+        with pytest.raises(MalformedManifestError):
+            verify_packed_bundle(bad_mf_zip)
+        assert opened == [DEFAULT_MANIFEST_FILENAME]
+
+    def test_walk_onerror_propagates_oserror(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def _failing_walk(top, topdown=True, onerror=None, followlinks=False):
+            if onerror is not None:
+                onerror(PermissionError("simulated unreadable directory"))
+            return iter(())
+
+        monkeypatch.setattr(os, "walk", _failing_walk)
+        with pytest.raises(PermissionError, match="simulated unreadable directory"):
+            walk_bundle_files(tmp_path)
+
+    def test_prefix_case_and_file_vs_dir_collisions_rejected(
+        self, tmp_path: Path
+    ) -> None:
+        bundle = tmp_path / "bundle"
+        _write_bytes(bundle / "Dir" / "x.txt", b"x")
+        _write_bytes(bundle / "sub", b"file")
+
+        # Directory-prefix case collision in pack_bundle.
+        with pytest.raises(CaseMismatchError, match="Directory-prefix case collision"):
+            pack_bundle(bundle, tmp_path / "pc.zip", ["Dir/x.txt", "dir/y.txt"])
+
+        # File-vs-directory collision in pack_bundle (both orders).
+        with pytest.raises(PathEscapeError, match="File-vs-directory"):
+            pack_bundle(bundle, tmp_path / "fd1.zip", ["sub", "sub/child.txt"])
+        with pytest.raises(PathEscapeError, match="File-vs-directory"):
+            pack_bundle(bundle, tmp_path / "fd2.zip", ["sub/child.txt", "sub"])
+
+        # Directory-prefix case collision and file-vs-dir collision in verify_packed_bundle.
+        dir_case_zip = tmp_path / "dircase.zip"
+        with zipfile.ZipFile(dir_case_zip, "w") as zf:
+            zf.writestr("Dir/x.txt", b"x")
+            zf.writestr("dir/y.txt", b"y")
+        with pytest.raises(CaseMismatchError, match="Directory-prefix case collision"):
+            verify_packed_bundle(dir_case_zip)
+
+        file_dir_zip = tmp_path / "filedir.zip"
+        with zipfile.ZipFile(file_dir_zip, "w") as zf:
+            zf.writestr("sub", b"file")
+            zf.writestr("sub/child.txt", b"child")
+        with pytest.raises(PathEscapeError, match="File-vs-directory"):
+            verify_packed_bundle(file_dir_zip)
+
+    def test_pack_rejects_explicit_empty_paths_and_out_inside_root_junction(
+        self, tmp_path: Path
+    ) -> None:
+        bundle = tmp_path / "bundle"
+        _write_bytes(bundle / "a.txt", b"alpha")
+
+        # Explicit empty list MUST raise instead of falling back to auto-walk.
+        with pytest.raises(ManifestError, match="at least one file"):
+            pack_bundle(bundle, tmp_path / "empty_list.zip", [])
+
+        # Output inside bundle via NTFS junction pointing outside MUST be rejected.
+        if os.name == "nt":
+            outside = tmp_path / "outside_out"
+            outside.mkdir()
+            junc = bundle / "out_junc"
+            proc = subprocess.run(
+                ["cmd.exe", "/c", "mklink", "/J", str(junc), str(outside)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                try:
+                    with pytest.raises(PathEscapeError, match="inside bundle root"):
+                        pack_bundle(bundle, junc / "escaped.zip", ["a.txt"])
+                    with pytest.raises(PathEscapeError, match="symlink or junction"):
+                        pack_bundle(bundle, junc, ["a.txt"])
+                finally:
+                    if junc.exists():
+                        os.rmdir(junc)
+
+    def test_pack_streaming_crlf_boundary_across_64k_chunk(
+        self, tmp_path: Path
+    ) -> None:
+        # Place '\r' at byte 65535 and '\n' at byte 65536 (chunk boundary).
+        raw = b"x" * 65535 + b"\r\n" + b"y" * 100
+        expected_norm = b"x" * 65535 + b"\n" + b"y" * 100
+        bundle = tmp_path / "boundary"
+        _write_bytes(bundle / "edge.txt", raw)
+
+        archive = tmp_path / "boundary.zip"
+        pack_bundle(bundle, archive, hash_normalization=NORMALIZATION_CRLF_TO_LF)
+        with zipfile.ZipFile(archive, "r") as zf:
+            manifest = json.loads(zf.read(DEFAULT_MANIFEST_FILENAME).decode("utf-8"))
+            entry = manifest["files"][0]
+            assert entry["size"] == len(expected_norm)
+            assert entry["sha256"] == _sha256(expected_norm)
+            assert zf.read("edge.txt") == raw
+
+        assert verify_packed_bundle(archive)["status"] == "verified"
