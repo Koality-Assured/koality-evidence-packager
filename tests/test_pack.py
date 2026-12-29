@@ -739,3 +739,44 @@ class TestDeterministicPack:
             assert zf.read("edge.txt") == raw
 
         assert verify_packed_bundle(archive)["status"] == "verified"
+
+    def test_verify_packed_bundle_manifest_over_64k_and_half_total_cap(
+        self, tmp_path: Path
+    ) -> None:
+        # Regression test: _read_zip_member_capped must compare cumulative
+        # member_bytes against total_remaining (not already-decremented total_rem),
+        # so a manifest > 64 KiB that exceeds max_total_bytes / 2 still verifies
+        # when total uncompressed size fits within max_total_bytes.
+        bundle = tmp_path / "large_mf"
+        # Create enough entries with long filenames so evidence-manifest.json > 64 KiB.
+        file_count = 350
+        for idx in range(file_count):
+            name = f"dir_{idx:03d}/" + ("segment_" * 10) + f"{idx:03d}.txt"
+            _write_bytes(bundle / name, b"x")
+
+        archive = tmp_path / "large_mf.zip"
+        pack_bundle(bundle, archive)
+
+        with zipfile.ZipFile(archive, "r") as zf:
+            mf_size = zf.getinfo(DEFAULT_MANIFEST_FILENAME).file_size
+            total_size = sum(info.file_size for info in zf.infolist())
+
+        assert mf_size > 65_536
+        # Choose max_total_bytes so mf_size > max_total_bytes / 2 AND total_size <= max_total_bytes.
+        assert mf_size * 2 > total_size
+        cap_total = total_size
+        report = verify_packed_bundle(
+            archive,
+            max_member_bytes=mf_size,
+            max_total_bytes=cap_total,
+        )
+        assert report["status"] == "verified"
+        assert report["verified_count"] == file_count
+
+        # And cap_total - 1 must fail closed.
+        with pytest.raises(ManifestError, match="exceeds max_total_bytes"):
+            verify_packed_bundle(
+                archive,
+                max_member_bytes=mf_size,
+                max_total_bytes=cap_total - 1,
+            )

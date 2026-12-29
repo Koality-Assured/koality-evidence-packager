@@ -1507,7 +1507,7 @@ def _read_zip_member_capped(
                     f"Archive member {info.filename!r} exceeds max_member_bytes "
                     f"({max_member_bytes})"
                 )
-            if member_bytes > total_rem:
+            if member_bytes > total_remaining:
                 raise ManifestError(
                     f"Archive extraction exceeds max_total_bytes while reading "
                     f"{info.filename!r}"
