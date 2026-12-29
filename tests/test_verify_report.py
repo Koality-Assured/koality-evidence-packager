@@ -35,6 +35,7 @@ from evidence_packager import (
     NORMALIZATION_RAW,
     TAMPER_REPORT_VERSION,
     MalformedManifestError,
+    ManifestError,
     escape_coreutils_filename,
     format_coreutils_line,
     generate_coreutils_manifest,
@@ -663,16 +664,57 @@ class TestCoreutilsInterop:
         assert report["verified_count"] == 2
         assert report["failed_count"] == 0
 
-    def test_coreutils_text_mode_for_crlf_normalization(self, tmp_path: Path) -> None:
-        _write_bytes(tmp_path / "note.txt", b"a\r\nb\r\n")
+    def test_coreutils_rejects_crlf_normalization_and_roundtrips_raw_crlf(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        raw_crlf = b"a\r\nb\r\n"
+        _write_bytes(tmp_path / "note.txt", raw_crlf)
+
+        with pytest.raises(ManifestError, match="strictly raw-byte SHA-256"):
+            generate_coreutils_manifest(
+                tmp_path,
+                ["note.txt"],
+                hash_normalization=NORMALIZATION_CRLF_TO_LF,
+                manifest_path=DEFAULT_COREUTILS_FILENAME,
+            )
+
+        rc = cli_main(
+            [
+                "--root",
+                str(tmp_path),
+                "--write",
+                "--format",
+                MANIFEST_FORMAT_COREUTILS,
+                "--normalization",
+                NORMALIZATION_CRLF_TO_LF,
+                "note.txt",
+            ]
+        )
+        assert rc == EXIT_USAGE_ERROR
+        assert "strictly raw-byte SHA-256" in capsys.readouterr().err
+
         content = generate_coreutils_manifest(
             tmp_path,
             ["note.txt"],
-            hash_normalization=NORMALIZATION_CRLF_TO_LF,
             manifest_path=DEFAULT_COREUTILS_FILENAME,
         )
-        expected_norm = _sha256(b"a\nb\n")
-        assert content == f"{expected_norm}  note.txt\n"
+        expected_raw = _sha256(raw_crlf)
+        assert content == f"{expected_raw} *note.txt\n"
+
+        rc = cli_main(
+            [
+                "verify",
+                "--root",
+                str(tmp_path),
+                "--format",
+                MANIFEST_FORMAT_COREUTILS,
+            ]
+        )
+        assert rc == EXIT_OK
+        report = json.loads(capsys.readouterr().out)
+        assert report["status"] == "verified"
+        assert report["verified_count"] == 1
+        assert report["failed_count"] == 0
 
     def test_coreutils_multi_failure_tamper_report(self, tmp_path: Path) -> None:
         ok_file = _write_bytes(tmp_path / "ok.txt", b"ok")

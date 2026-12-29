@@ -238,6 +238,7 @@ Failure `kind` values:
 
 ## GNU Coreutils Interop (`--format coreutils`, Slice 3)
 
-- Format per line: `<prefix><hex64> <mode><filename>\n` where `<hex64>` is 64 lowercase hex characters and `<mode>` is `*` (binary, default for raw hashing) or ` ` (text, used for CRLF/CR-to-LF normalization).
+- Format per line: `<prefix><hex64> <mode><filename>\n` where `<hex64>` is 64 lowercase hex characters and `<mode>` is `*` (binary) or ` ` (text). Emission (`generate_coreutils_manifest` / `--write --format coreutils`) is strictly raw-byte SHA-256 with binary mode `*` to match POSIX `sha256sum -c`; non-raw `hash_normalization` modes (such as `CRLF and CR line endings normalized to LF before hashing`) are rejected.
 - Filenames containing `\`, `\n`, or `\r` receive a leading `\` line prefix with `\` → `\\`, `\n` → `\n`, and `\r` → `\r` escaping per GNU coreutils `sha256sum`.
-- Verification defaults to raw bytes (`"none"`), rejects malformed lines / bad hex / bad escapes / BOM / invalid UTF-8 / duplicates with exit `3`, and applies the same bundle path-safety rules (`path_escape` for backslashes, traversal, reserved names, etc.) with exit `2`.
+- Line-ending tolerance on parse: `parse_coreutils_manifest` strips a single trailing `\r` immediately before `\n` (accepting CRLF-terminated checksum files); any bare `\r` inside a line is rejected as malformed with exit `3`.
+- Verification parses both `*` and ` ` mode flags, always hashes raw bytes (`"none"`), rejects malformed lines / bad hex / bad escapes / BOM / invalid UTF-8 / duplicates with exit `3`, and applies the same bundle path-safety rules (`path_escape` for backslashes, traversal, reserved names, etc.) with exit `2`.

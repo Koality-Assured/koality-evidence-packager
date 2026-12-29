@@ -930,16 +930,23 @@ def generate_coreutils_manifest(
 ) -> str:
     """Generate a GNU coreutils ``sha256sum``-compatible manifest string.
 
-    Entries are sorted lexicographically by normalized POSIX relative path.
-    Uses binary mode (``*``) for raw-byte hashing and text mode (`` ``) for
-    CRLF/CR-to-LF normalization. Writes raw UTF-8 LF bytes if ``manifest_path``
-    is provided.
+    Entries are sorted lexicographically by normalized POSIX relative path and
+    always hashed as raw bytes using binary mode (``*``) to match POSIX
+    ``sha256sum -c`` and ``verify --format coreutils``. Rejects non-raw
+    ``hash_normalization`` modes (such as ``NORMALIZATION_CRLF_TO_LF``) with
+    :class:`ManifestError`. Writes raw UTF-8 LF bytes if ``manifest_path`` is
+    provided.
     """
     if isinstance(paths, (str, bytes)):
         raise TypeError("paths must be a sequence of relative paths, not str or bytes")
 
     root_resolved = _validate_root(root)
     normalization = _validate_normalization(hash_normalization)
+    if normalization not in (NORMALIZATION_RAW, NORMALIZATION_RAW_ALIAS):
+        raise ManifestError(
+            "GNU coreutils sha256sum interop is strictly raw-byte SHA-256; "
+            f"unsupported hash_normalization for coreutils output: {normalization!r}"
+        )
     if not paths:
         raise ManifestError("paths must contain at least one file")
 
@@ -978,9 +985,8 @@ def generate_coreutils_manifest(
         records.append((rel, digest))
 
     records.sort(key=lambda pair: pair[0])
-    binary = normalization in (NORMALIZATION_RAW, NORMALIZATION_RAW_ALIAS)
     content = "".join(
-        format_coreutils_line(digest, rel, binary=binary) for rel, digest in records
+        format_coreutils_line(digest, rel, binary=True) for rel, digest in records
     )
 
     if out_resolved is not None:
