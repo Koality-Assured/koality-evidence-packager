@@ -666,9 +666,12 @@ class TestKeySafetyAndHardening:
             assert rep["signature"]["status"] == SIGNATURE_STATUS_FAILED
             assert "only Ed25519" in rep["signature"]["detail"]
 
-        # Public key passed as private key
+        # Public key passed as private key (0o600 so we hit the PEM-role check on POSIX)
+        ed_pub_600 = _write_bytes(
+            keys / "ed_pub_600.key", ed_pub.read_bytes(), mode=0o600
+        )
         with pytest.raises(KeyFileError, match="got a public key"):
-            load_ed25519_private_key(ed_pub)
+            load_ed25519_private_key(ed_pub_600)
 
         # Private key passed as public key
         with pytest.raises(KeyFileError, match="got a private key"):
@@ -865,6 +868,7 @@ class TestKeySafetyAndHardening:
         class _FakeFifoStat:
             st_mode = stat.S_IFIFO | 0o600
             st_file_attributes = 0
+            st_reparse_tag = 0
             st_ino = 1
             st_dev = 1
             st_size = 0
