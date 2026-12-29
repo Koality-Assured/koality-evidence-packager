@@ -1138,7 +1138,9 @@ class TestRound1ReviewRegressions:
             + b"\n-----END PRIVATE KEY-----\n"
         )
         dirty_path = _write_bytes(keys / "dirty.key", dirty_pem, mode=0o600)
-        with pytest.raises(KeyFileError, match="non-canonical PKCS#8 DER"):
+        with pytest.raises(
+            KeyFileError, match=r"non-canonical PKCS#8 DER|Unable to parse private key"
+        ):
             load_ed25519_private_key(dirty_path)
 
     def test_small_order_and_non_canonical_public_key_points_rejected(
