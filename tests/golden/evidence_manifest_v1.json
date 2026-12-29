@@ -1,0 +1,27 @@
+{
+  "manifest_version": 1,
+  "hash_algorithm": "SHA-256",
+  "hash_normalization": "none",
+  "files": [
+    {
+      "path": "a/nested.bin",
+      "sha256": "054edec1d0211f624fed0cbca9d4f9400b0e491c43742af2c5b0abebf0c990d8",
+      "size": 4
+    },
+    {
+      "path": "empty.txt",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "size": 0
+    },
+    {
+      "path": "notes.txt",
+      "sha256": "a948904f2f0f479b8f8197694b30184b0d2ed1c1cd2a1ec0fb85d299a192a447",
+      "size": 12
+    },
+    {
+      "path": "z.json",
+      "sha256": "55f66c2c5aeb275ff5b1ae26b321d5c0b8ceda8c034b19c2643e046d024919f3",
+      "size": 13
+    }
+  ]
+}
