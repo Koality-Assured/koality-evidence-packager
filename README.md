@@ -20,29 +20,33 @@
 
 ---
 
-## Status: Slices 0, 1 & 3 (POC Complete)
+## Status: Slices 0–3 Implemented
 
-This repository implements **Slices 0, 1, and 3** of `koality-evidence-packager`, completing the end-to-end POC workflow (**bundle → manifest → verify → tamper report on a modified file**):
+This repository implements **Slices 0, 1, 2, and 3** of `koality-evidence-packager`, completing the end-to-end deterministic offline workflow (**bundle → canonical pack → manifest → verify → tamper report**):
 
 - **Reusable library module (`evidence_packager.packaging`)** extracted and hardened from the per-paper `verify_sha256_manifest.py` scripts in `Koality-Assured/koality-whitepapers`:
   - `generate_manifest_v1(root, paths, hash_normalization="none", manifest_path=None)`
   - `generate_manifest(root, paths, hash_normalization="none", manifest_path=None, manifest_version=0)`
   - `generate_coreutils_manifest(root, paths, hash_normalization="none", manifest_path=None)`
+  - `walk_bundle_files(root, exclude=())`
+  - `pack_bundle(root, out_path, paths=None, manifest_path="evidence-manifest.json", hash_normalization="none")`
+  - `verify_packed_bundle(archive_path, manifest_path="evidence-manifest.json")`
   - `verify_manifest(root, manifest_path)`
   - `verify_bundle_report(root, manifest_path, fmt="json")`
   - `normalized_bytes(raw_bytes, normalization="none")`
   - `serialize_manifest(manifest)`
   - `escape_coreutils_filename` / `unescape_coreutils_filename` / `format_coreutils_line` / `parse_coreutils_manifest`
 - **Bundle layout & Manifest Schema v1** ([`docs/MANIFEST.md`](docs/MANIFEST.md)): `bundle/` directory plus `bundle/evidence-manifest.json` containing `{manifest_version: 1, hash_algorithm: "SHA-256", hash_normalization, files: [{path, sha256, size}]}` with fixed key order, lexicographic POSIX path sorting, 2-space indent, LF line endings, and a single trailing newline.
+- **Canonical ordering & deterministic zip `pack` (Slice 2)**: writes a freshly generated schema v1 manifest (`evidence-manifest.json` by default) and all evidence files into a byte-deterministic `.zip` archive in strict lexicographic POSIX path order with fixed timestamp `(1980, 1, 1, 0, 0, 0)`, `create_system = 3` (Unix), normalized mode `0o100644 << 16`, `ZIP_DEFLATED` level `9`, and zero extra fields/UID/GID/comments. Rejects symlinks, NTFS junctions, non-regular files, `--out` inside `--root`, and all traversal/reserved-name/ADS vectors. Includes `verify_packed_bundle()` for safe zip-slip-checked unpack + verify roundtrips.
 - **Multi-failure `verify` subcommand & tamper reports (Slice 3)**: recomputes every entry without stopping at the first failure, collecting all `missing`, `mismatch` (with `size_mismatch` detail on schema v1), `unreadable`, `case_mismatch`, and `path_escape` failures sorted deterministically by `(path, kind)` into a fixed-key JSON report (`report_version: "1"`).
 - **GNU coreutils `sha256sum` interop (`--format coreutils`)**: emits strictly raw-byte `<prefix><hex64> *<filename>` lines (rejecting CRLF→LF normalization so emitted digests always match POSIX `sha256sum -c` and `verify --format coreutils`) and parses both `*` and ` ` mode flags with leading `\` escaping for `\`, `\n`, and `\r`.
 - **Strict schema validation & versioning**: refuses unknown `manifest_version` values, unexpected extra keys (`additionalProperties: false`), invalid/negative/boolean `size` values, invalid hex digests, and malformed coreutils lines with exit code `3`. Auto-detects Slice 0 legacy list-shaped manifests (`sha256-manifest.json`).
 - **Explicit normalization modes**: raw bytes (`"none"`, alias `"raw"`) is the default so line-ending or encoding rewrites cannot pass silently; declared CRLF/CR-to-LF normalization (`"CRLF and CR line endings normalized to LF before hashing"`) is an explicit compatibility option for existing `koality-whitepapers` benchmark manifests.
-- **Hardened path & case checks**: rejects absolute paths, `..` and `.` segments, Windows drives (`C:foo`, `C:/...`), UNC paths, backslashes, null bytes, empty/double slashes, colons/NTFS streams, trailing dots/spaces, reserved Windows device names, 8.3 short-name aliases, duplicate entries, self-references, symlinks/junctions escaping the bundle root, and case-only mismatches on disk on both Windows and Linux.
+- **Hardened path & case checks**: rejects absolute paths, `..` and `.` segments, Windows drives (`C:foo`, `C:/...`), UNC paths, backslashes, null bytes, empty/double slashes, colons/NTFS streams, trailing dots/spaces, reserved Windows device names, 8.3 short-name aliases, duplicate entries, self-references, symlinks/junctions escaping the bundle root (all symlinks/junctions during `pack`), and case-only mismatches on disk on both Windows and Linux.
 - **Strict RFC 8259 JSON parsing**: rejects UTF-8 BOM, `NaN`/`Infinity`/`-Infinity`, non-finite floats, lone UTF-16 surrogates, duplicate keys, excessive nesting (`MAX_JSON_DEPTH = 64`), and catches `RecursionError`.
 - **Zero network calls and zero LLM calls** anywhere in the package.
 
-Capabilities planned for later slices (deterministic `pack` archives, detached Ed25519 signing, and Docker/PyInstaller release packaging) are **not implemented yet** — see [Roadmap](#roadmap) below.
+Capabilities planned for later slices (detached Ed25519 signing and Docker/PyInstaller release packaging) are **not implemented yet** — see [Roadmap](#roadmap) below.
 
 ## Install
 
@@ -103,6 +107,12 @@ Example tamper report (`tamper-report.json`):
 ## CLI Usage
 
 ```bash
+# Pack a directory deterministically into a byte-identical zip with schema v1 manifest
+koality-evidence-packager pack --root ./bundle --out ./bundle.zip
+
+# Pack explicit paths (sorted canonically regardless of argument order)
+koality-evidence-packager pack --root ./bundle --out ./bundle.zip logs/run.txt report.json
+
 # Write a schema v1 manifest (evidence-manifest.json) using default raw-byte SHA-256
 koality-evidence-packager --root ./bundle --write report.json logs/run.txt
 
@@ -147,9 +157,16 @@ from evidence_packager import (
     generate_coreutils_manifest,
     generate_manifest,
     generate_manifest_v1,
+    pack_bundle,
     verify_bundle_report,
     verify_manifest,
+    verify_packed_bundle,
 )
+
+# Deterministic zip archive with canonical schema v1 manifest
+packed = pack_bundle("./bundle", "./bundle.zip")
+roundtrip = verify_packed_bundle(packed.archive_path)
+assert roundtrip["status"] == "verified"
 
 # Schema v1 with raw bytes ("none" default) and canonical path sorting
 generate_manifest_v1(
@@ -192,7 +209,7 @@ pytest tests
 | --- | --- | --- |
 | Slice 0 | Extract and harden manifest library (`packaging.py`), thin CLI, synthetic unit tests | **Implemented** |
 | Slice 1 | Bundle layout and manifest schema v1 ([`docs/MANIFEST.md`](docs/MANIFEST.md), `manifest_version`, `size`, golden test) | **Implemented** |
-| Slice 2 | Canonical ordering and deterministic archive (`pack`) output | Planned |
+| Slice 2 | Canonical ordering and deterministic archive (`pack`) output | **Implemented** |
 | Slice 3 | `verify` command with multi-entry tamper reports (`0/1/2/3`) and `--format coreutils` | **Implemented** |
 | Slice 4 | Optional detached Ed25519 signing (`sign` / signature verification) | Planned |
 | Slice 5 | Docker image, PyInstaller single-file binary, and release compatibility suite | Planned |

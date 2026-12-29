@@ -242,3 +242,62 @@ Failure `kind` values:
 - Filenames containing `\`, `\n`, or `\r` receive a leading `\` line prefix with `\` → `\\`, `\n` → `\n`, and `\r` → `\r` escaping per GNU coreutils `sha256sum`.
 - Line-ending tolerance on parse: `parse_coreutils_manifest` strips a single trailing `\r` immediately before `\n` (accepting CRLF-terminated checksum files); any bare `\r` inside a line is rejected as malformed with exit `3`.
 - Verification parses both `*` and ` ` mode flags, always hashes raw bytes (`"none"`), rejects malformed lines / bad hex / bad escapes / BOM / invalid UTF-8 / duplicates with exit `3`, and applies the same bundle path-safety rules (`path_escape` for backslashes, traversal, reserved names, etc.) with exit `2`.
+
+---
+
+## Deterministic Archive Format (`pack`, Slice 2)
+
+The `pack` subcommand (`koality-evidence-packager pack --root <dir> --out <bundle.zip> [paths...]`) and `pack_bundle()` write a self-contained, byte-deterministic `.zip` archive containing all selected evidence files plus a freshly generated canonical schema v1 manifest (`evidence-manifest.json` by default, configurable with `--manifest`).
+
+### Archive Layout
+
+Archive entries sit at the zip root so unpacking directly into a directory produces the canonical `bundle/` layout:
+
+```text
+<bundle.zip>
+├── <sorted evidence files at POSIX relative paths>
+└── evidence-manifest.json   (sorted into the same lexicographic member list)
+```
+
+- When `[paths...]` is omitted, `walk_bundle_files()` performs a top-down `os.walk(followlinks=False)` with sorted `dirnames` and `filenames` in Unicode code-point order, excluding any pre-existing file at the target `manifest_path` so the canonical manifest is always regenerated.
+- When `[paths...]` is provided explicitly, passing `manifest_path` is rejected as self-inclusion.
+- `--out` MUST NOT resolve inside `--root`.
+
+### Deterministic Zip Metadata
+
+Every archive member (evidence files and manifest alike) is written with fixed metadata so identical inputs produce byte-identical `.zip` SHA-256 digests regardless of argument order, file modification times, umask, UID/GID, or operating system:
+
+| Property | Fixed Value |
+| --- | --- |
+| Member ordering | Strict lexicographic Unicode code-point order over POSIX `/` relative paths |
+| `date_time` | `(1980, 1, 1, 0, 0, 0)` |
+| `create_system` | `3` (Unix) |
+| `create_version` / `extract_version` | `20` |
+| `external_attr` | `0o100644 << 16` (`S_IFREG \| 0o644`) |
+| `internal_attr` / `reserved` / `flag_bits` / `volume` | `0` (`flag_bits` UTF-8 flag set automatically for non-ASCII names) |
+| Compression method / level | `ZIP_DEFLATED`, level `9` |
+| `extra` / member `comment` / archive `comment` | `b""` (empty; no UID/GID/timestamp extra fields) |
+
+### Exit Codes (`pack` subcommand)
+
+| Code | Meaning |
+| --- | --- |
+| `0` | Archive written successfully (summary line with SHA-256 and byte length emitted to stdout as UTF-8 LF). |
+| `1` | Usage or environment error (invalid CLI args, missing/invalid root, empty explicit path list, `--out` inside `--root` or symlink/junction, invalid path, symlink/junction/non-regular file, I/O error). |
+
+### Safety & Normalization Rules
+
+- Symlinks, NTFS junctions / reparse points, and non-regular files (FIFOs, sockets, devices) are rejected during both directory walks and explicit path resolution.
+- `os.walk` errors propagate immediately (`onerror` re-raises) so unreadable directories fail closed.
+- All [Path Rules](#path-rules) (no absolute paths, `..`/`.` traversal, backslashes, Windows drives, ADS/colons, reserved names, trailing dots/spaces, duplicate paths, directory-prefix case collisions such as `Dir/x.txt` vs `dir/y.txt`, or file-vs-directory collisions such as `sub` vs `sub/child.txt`) are enforced before any archive is written.
+- Directory entries ending in `/` and MS-DOS directory entries (`external_attr & 0x10` when POSIX `S_IFMT == 0`) are rejected during archive verification.
+- Passing an explicit empty `paths=[]` list to `pack_bundle()` raises `ManifestError`; omit `paths` (`None`) to auto-walk `--root`.
+- `--out` is checked against `--root` both lexically (`os.path.abspath`) and after resolution, and symlink/junction output paths are rejected.
+- File hashing and zip writing stream in fixed 64 KiB chunks so large bundles do not load all file contents into memory.
+- Raw file bytes are stored unmodified inside the archive. When `--normalization` is set to `CRLF and CR line endings normalized to LF before hashing`, only the manifest's `size` and `sha256` use the normalized byte stream; unpacking and verifying with `verify` recomputes digests under that declared mode.
+- The archive is written to a sibling temp file and atomically moved into place with `os.replace()` only after all entries succeed.
+- `verify_packed_bundle(archive_path, manifest_path="evidence-manifest.json", *, max_members=10_000, max_member_bytes=256 MiB, max_total_bytes=1 GiB)`:
+  - Rejects duplicate, case-colliding, directory-prefix-colliding, file-vs-directory-colliding, unsafe, directory, MS-DOS directory, or non-regular/symlink archive members.
+  - Enforces streaming decompression caps against actual decompressed byte counts (never trusting `ZipInfo.file_size`).
+  - Parses and validates the manifest **before** extracting other members and rejects any unlisted extra archive member not declared in the manifest.
+- **Cross-`zlib` determinism note:** `pack` fixes `ZIP_DEFLATED` level `9`, `create_system = 3`, timestamps, permissions, and empty extra fields/comments. Byte-for-byte archive identity across platforms holds when both hosts use matching `zlib` deflate output (verified in CI on `ubuntu-latest` and `windows-latest`). Major `zlib` implementation forks (e.g., zlib-ng vs stock zlib) can emit distinct valid deflate byte streams for identical input; the inner schema v1 `evidence-manifest.json` bytes remain identical regardless of `zlib` version.

@@ -1,8 +1,10 @@
-"""CLI wrapper for SHA-256 manifest generation, verification, and tamper reports.
+"""CLI wrapper for SHA-256 manifest generation, deterministic packing, and verification.
 
-Supports the Slice 3 ``verify`` subcommand (multi-error JSON tamper report,
-GNU coreutils ``sha256sum`` interop, and stable exit codes ``0/1/2/3``) while
-preserving Slice 0-1 flag-based invocation (``--root``/``--manifest``/``--write``).
+Supports the Slice 2 ``pack`` subcommand (byte-deterministic zip archive with
+canonical schema v1 manifest) and the Slice 3 ``verify`` subcommand
+(multi-error JSON tamper report, GNU coreutils ``sha256sum`` interop, and
+stable exit codes ``0/1/2/3``) while preserving Slice 0-1 flag-based
+invocation (``--root``/``--manifest``/``--write``).
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ from evidence_packager.packaging import (
     ManifestError,
     generate_coreutils_manifest,
     generate_manifest,
+    pack_bundle,
     serialize_manifest,
     verify_bundle_report,
     verify_manifest,
@@ -151,17 +154,94 @@ def _run_verify_subcommand(argv: Sequence[str]) -> int:
     return EXIT_INTEGRITY_FAILURE
 
 
+def _run_pack_subcommand(argv: Sequence[str]) -> int:
+    parser = _VerifyArgumentParser(
+        prog="koality-evidence-packager pack",
+        description=(
+            "Pack bundle files and a canonical schema v1 manifest into a "
+            "byte-deterministic zip archive (fixed timestamp 1980-01-01, "
+            "Unix create_system=3, normalized mode 0644, sorted POSIX order)."
+        ),
+    )
+    parser.add_argument(
+        "--root",
+        type=Path,
+        default=Path("."),
+        help="Bundle root directory (default: current directory).",
+    )
+    parser.add_argument(
+        "--out",
+        type=Path,
+        required=True,
+        help="Output .zip archive path (must not reside inside --root).",
+    )
+    parser.add_argument(
+        "--manifest",
+        type=str,
+        default=DEFAULT_MANIFEST,
+        help=(
+            "Relative POSIX manifest path inside the archive "
+            f"(default: {DEFAULT_MANIFEST})."
+        ),
+    )
+    parser.add_argument(
+        "--normalization",
+        type=str,
+        default=DEFAULT_NORMALIZATION,
+        help=(
+            "Declared hash normalization mode for the archive manifest "
+            f"(default: {DEFAULT_NORMALIZATION!r})."
+        ),
+    )
+    parser.add_argument(
+        "paths",
+        nargs="*",
+        help=(
+            "Optional relative POSIX file paths to include. When omitted, "
+            "--root is walked deterministically."
+        ),
+    )
+
+    try:
+        args = parser.parse_args(argv)
+    except _CliUsageError as exc:
+        _write_utf8_lf(sys.stderr, f"Usage error: {exc}\n")
+        return EXIT_USAGE_ERROR
+
+    try:
+        result = pack_bundle(
+            args.root,
+            args.out,
+            args.paths if args.paths else None,
+            manifest_path=args.manifest,
+            hash_normalization=args.normalization,
+        )
+    except (OSError, UnicodeError, ManifestError, ValueError, TypeError) as exc:
+        _write_utf8_lf(sys.stderr, f"Pack error: {exc}\n")
+        return EXIT_USAGE_ERROR
+
+    _write_utf8_lf(
+        sys.stdout,
+        f"Packed {result.file_count} files (+ {result.manifest_path}) into "
+        f"{result.archive_path} (sha256={result.archive_sha256}, "
+        f"bytes={result.archive_size}, normalization={result.hash_normalization!r}).\n",
+    )
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "verify":
         return _run_verify_subcommand(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "pack":
+        return _run_pack_subcommand(raw_argv[1:])
 
     parser = argparse.ArgumentParser(
         prog="koality-evidence-packager",
         description=(
-            "Generate or verify deterministic SHA-256 manifests (Slices 0, 1, 3). "
-            "Use 'koality-evidence-packager verify ...' for multi-error tamper "
-            "reports and exit codes 0/1/2/3."
+            "Generate, pack, or verify deterministic SHA-256 evidence bundles "
+            "(Slices 0-3). Use 'pack' for deterministic zip archives and 'verify' "
+            "for multi-error tamper reports and exit codes 0/1/2/3."
         ),
     )
     parser.add_argument(
