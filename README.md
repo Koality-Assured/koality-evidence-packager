@@ -20,9 +20,9 @@
 
 ---
 
-## Status: Slices 0–3 Implemented
+## Status: Slices 0–4 Implemented
 
-This repository implements **Slices 0, 1, 2, and 3** of `koality-evidence-packager`, completing the end-to-end deterministic offline workflow (**bundle → canonical pack → manifest → verify → tamper report**):
+This repository implements **Slices 0, 1, 2, 3, and 4** of `koality-evidence-packager`, completing the end-to-end deterministic offline workflow (**bundle → canonical pack → manifest → optional Ed25519 sign → verify → tamper report**):
 
 - **Reusable library module (`evidence_packager.packaging`)** extracted and hardened from the per-paper `verify_sha256_manifest.py` scripts in `Koality-Assured/koality-whitepapers`:
   - `generate_manifest_v1(root, paths, hash_normalization="none", manifest_path=None)`
@@ -33,6 +33,8 @@ This repository implements **Slices 0, 1, 2, and 3** of `koality-evidence-packag
   - `verify_packed_bundle(archive_path, manifest_path="evidence-manifest.json")`
   - `verify_manifest(root, manifest_path)`
   - `verify_bundle_report(root, manifest_path, fmt="json")`
+  - `sign_manifest(root, manifest_path, private_key_path, signature_path=None)`
+  - `verify_manifest_signature(root, manifest_path, public_key_path=None, signature_path=None, require_signature=False)`
   - `normalized_bytes(raw_bytes, normalization="none")`
   - `serialize_manifest(manifest)`
   - `escape_coreutils_filename` / `unescape_coreutils_filename` / `format_coreutils_line` / `parse_coreutils_manifest`
@@ -45,8 +47,9 @@ This repository implements **Slices 0, 1, 2, and 3** of `koality-evidence-packag
 - **Hardened path & case checks**: rejects absolute paths, `..` and `.` segments, Windows drives (`C:foo`, `C:/...`), UNC paths, backslashes, null bytes, empty/double slashes, colons/NTFS streams, trailing dots/spaces, reserved Windows device names, 8.3 short-name aliases, duplicate entries, self-references, symlinks/junctions escaping the bundle root (all symlinks/junctions during `pack`), and case-only mismatches on disk on both Windows and Linux.
 - **Strict RFC 8259 JSON parsing**: rejects UTF-8 BOM, `NaN`/`Infinity`/`-Infinity`, non-finite floats, lone UTF-16 surrogates, duplicate keys, excessive nesting (`MAX_JSON_DEPTH = 64`), and catches `RecursionError`.
 - **Zero network calls and zero LLM calls** anywhere in the package.
+- **Optional detached Ed25519 signing (Slice 4, [`docs/SIGNING.md`](docs/SIGNING.md))**: `sign` writes a raw 64-byte RFC 8032 Ed25519 signature over exact manifest file bytes (default `<manifest>.sig`). Rejects private keys inside the bundle root, hardlinks, symlinks/junctions, group/world-readable POSIX permissions, oversized files, encrypted PKCS#8 keys without passphrase, and non-Ed25519 keys with exit code `2` (never leaking key bytes). `verify` validates signatures before parsing the manifest and fails closed (exit `2`) on tampering, wrong/missing public keys, corrupted/truncated/oversized/non-canonical (`S >= L`) signatures, or stripped signature files when `--public-key` or `--require-signature` is supplied.
 
-Capabilities planned for later slices (detached Ed25519 signing and Docker/PyInstaller release packaging) are **not implemented yet** — see [Roadmap](#roadmap) below.
+Release packaging (Docker image and PyInstaller single-file binary) is **not implemented yet** — see [Roadmap](#roadmap) below.
 
 ## Install
 
@@ -116,6 +119,12 @@ koality-evidence-packager pack --root ./bundle --out ./bundle.zip logs/run.txt r
 # Write a schema v1 manifest (evidence-manifest.json) using default raw-byte SHA-256
 koality-evidence-packager --root ./bundle --write report.json logs/run.txt
 
+# Sign the manifest with an external Ed25519 PKCS#8 PEM private key (creates evidence-manifest.json.sig)
+koality-evidence-packager sign --root ./bundle --private-key ./signing-keys/ed25519.key
+
+# Verify a signed bundle (auto-discovers sibling .sig; fails closed exit 2 if stripped or tampered)
+koality-evidence-packager verify --root ./bundle --public-key ./signing-keys/ed25519.pub --require-signature
+
 # Verify with full multi-failure JSON tamper report and exit codes 0/1/2/3
 koality-evidence-packager verify --root ./bundle
 koality-evidence-packager verify --root ./bundle --report-out tamper-report.json
@@ -138,14 +147,19 @@ koality-evidence-packager --root ./bundle
 
 `python -m evidence_packager` accepts the exact same arguments.
 
-### Exit Codes (`verify` subcommand)
+### Exit Codes (`verify` / `sign` subcommands)
 
-| Code | Meaning |
-| --- | --- |
-| `0` | All entries verified (JSON report written to stdout or `--report-out`) |
-| `1` | Usage or environment error (invalid CLI args, missing/unreadable manifest file outside manifest content) |
-| `2` | At least one integrity failure (complete tamper report still written to stdout or `--report-out`) |
-| `3` | Malformed manifest (JSON syntax error, schema violation, unknown `manifest_version`, invalid hex, malformed coreutils line) |
+| Subcommand | Code | Meaning |
+| --- | --- | --- |
+| `verify` | `0` | All entries verified (and signature verified when present, or unsigned when none exists/requested) |
+| `verify` | `1` | Usage or environment error (invalid CLI args, missing/unreadable manifest file outside manifest content) |
+| `verify` | `2` | At least one integrity failure or detached Ed25519 signature/key failure (tamper report still written) |
+| `verify` | `3` | Malformed manifest (JSON syntax error, schema violation, unknown `manifest_version`, invalid hex, malformed coreutils line) |
+| `sign` | `0` | Detached 64-byte Ed25519 signature written atomically |
+| `sign` | `1` | Usage or environment error (invalid CLI args, missing/unreadable manifest or key path, I/O error) |
+| `sign` | `2` | Key safety or cryptographic rejection (key inside bundle, symlink/junction, open POSIX mode, non-Ed25519/encrypted/corrupt key) |
+
+See [`docs/SIGNING.md`](docs/SIGNING.md) for key formats, OpenSSL key generation, trust model, and Windows ACL notes.
 
 The legacy Slice 0–1 invocation without the `verify` subcommand preserves its original `0` (verified/written) / `1` (any error) contract.
 
@@ -211,7 +225,7 @@ pytest tests
 | Slice 1 | Bundle layout and manifest schema v1 ([`docs/MANIFEST.md`](docs/MANIFEST.md), `manifest_version`, `size`, golden test) | **Implemented** |
 | Slice 2 | Canonical ordering and deterministic archive (`pack`) output | **Implemented** |
 | Slice 3 | `verify` command with multi-entry tamper reports (`0/1/2/3`) and `--format coreutils` | **Implemented** |
-| Slice 4 | Optional detached Ed25519 signing (`sign` / signature verification) | Planned |
+| Slice 4 | Optional detached Ed25519 signing (`sign` / signature verification, [`docs/SIGNING.md`](docs/SIGNING.md)) | **Implemented** |
 | Slice 5 | Docker image, PyInstaller single-file binary, and release compatibility suite | Planned |
 
 ## Security

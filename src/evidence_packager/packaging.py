@@ -621,16 +621,22 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-def _load_strict_json(manifest_path: Path, *, wrap_io_error: bool = True) -> Any:
-    """Read and parse a strict RFC 8259 JSON manifest."""
-    try:
-        raw_bytes = manifest_path.read_bytes()
-    except OSError as exc:
-        if wrap_io_error:
-            raise ManifestError(
-                f"Unable to read manifest file {manifest_path.name}: {exc}"
-            ) from exc
-        raise
+def _load_strict_json(
+    manifest_path: Path,
+    *,
+    wrap_io_error: bool = True,
+    raw_bytes: bytes | None = None,
+) -> Any:
+    """Read and parse a strict RFC 8259 JSON manifest (or parse supplied ``raw_bytes``)."""
+    if raw_bytes is None:
+        try:
+            raw_bytes = manifest_path.read_bytes()
+        except OSError as exc:
+            if wrap_io_error:
+                raise ManifestError(
+                    f"Unable to read manifest file {manifest_path.name}: {exc}"
+                ) from exc
+            raise
 
     try:
         raw_text = raw_bytes.decode("utf-8")
@@ -665,9 +671,12 @@ def _parse_and_validate_json_manifest(
     *,
     wrap_io_error: bool = True,
     case_collision_error: type[ManifestError] = MalformedManifestError,
+    raw_bytes: bytes | None = None,
 ) -> tuple[int, str, str, list[dict[str, Any]]]:
     """Parse and strictly validate a JSON manifest (v0 or v1) without touching entries."""
-    manifest = _load_strict_json(manifest_resolved, wrap_io_error=wrap_io_error)
+    manifest = _load_strict_json(
+        manifest_resolved, wrap_io_error=wrap_io_error, raw_bytes=raw_bytes
+    )
     if not isinstance(manifest, dict):
         raise MalformedManifestError("Manifest root must be a JSON object")
 
@@ -1051,6 +1060,10 @@ def generate_coreutils_manifest(
 def verify_manifest(
     root: str | Path,
     manifest_path: str | Path,
+    *,
+    signature_path: str | Path | None = None,
+    public_key_path: str | Path | None = None,
+    require_signature: bool = False,
 ) -> VerificationResult:
     """Verify every file entry in ``manifest_path`` against files under ``root``.
 
@@ -1059,17 +1072,33 @@ def verify_manifest(
     no ``size``) via explicit compatibility detection. Refuses unknown
     ``manifest_version`` values and unexpected extra keys.
 
+    If a detached Ed25519 signature file is present (sibling ``<manifest>.sig``
+    or explicit ``signature_path``), or if ``public_key_path`` /
+    ``require_signature`` is supplied, verifies the signature over the exact
+    manifest bytes first and fails closed on any error.
+
     Raises :class:`ManifestError` (a subclass of ``ValueError``) or one of its
     subclasses (:class:`MalformedManifestError`, :class:`PathEscapeError`,
-    :class:`CaseMismatchError`) on any schema, security, or integrity failure.
+    :class:`CaseMismatchError`, :class:`SignatureError`) on any schema,
+    security, signature, or integrity failure.
     """
+    from evidence_packager.signing import _verify_manifest_signature_with_bytes
+
     root_resolved = _validate_root(root)
     manifest_resolved = _resolve_manifest_input_path(root_resolved, manifest_path)
+    _sig_result, verified_manifest_bytes = _verify_manifest_signature_with_bytes(
+        root_resolved,
+        manifest_path,
+        public_key_path=public_key_path,
+        signature_path=signature_path,
+        require_signature=require_signature,
+    )
     schema_version, algorithm, normalization, entries = (
         _parse_and_validate_json_manifest(
             manifest_resolved,
             wrap_io_error=True,
             case_collision_error=CaseMismatchError,
+            raw_bytes=verified_manifest_bytes,
         )
     )
 
@@ -1122,6 +1151,10 @@ def verify_bundle_report(
     root: str | Path,
     manifest_path: str | Path,
     fmt: str = MANIFEST_FORMAT_JSON,
+    *,
+    signature_path: str | Path | None = None,
+    public_key_path: str | Path | None = None,
+    require_signature: bool = False,
 ) -> dict[str, Any]:
     """Verify every entry in ``manifest_path`` and return a complete tamper report.
 
@@ -1129,12 +1162,21 @@ def verify_bundle_report(
     integrity failure: it evaluates every manifest entry and collects all
     failures sorted deterministically by ``(path, kind)``.
 
+    When a detached Ed25519 signature file is present (sibling
+    ``<manifest>.sig`` or explicit ``signature_path``), or when
+    ``public_key_path`` or ``require_signature`` is supplied, validates the
+    signature over the exact manifest bytes **before** parsing the manifest.
+    Any signature failure fails closed with ``status: "failed"`` and a
+    ``signature`` object in the report (exit ``2``). When no signature is
+    present and none is requested, the report keeps its Slice 3 key layout
+    unchanged.
+
     Failure kinds: ``missing``, ``mismatch`` (with ``size_mismatch`` details
     when schema v1 ``size`` differs), ``unreadable``, ``case_mismatch``, and
     ``path_escape``.
 
     Raises:
-        ValueError: if ``fmt`` is unsupported.
+        ValueError: if ``fmt`` is unsupported or a path contains control chars.
         FileNotFoundError / NotADirectoryError / IsADirectoryError / OSError:
             if ``root`` or ``manifest_path`` cannot be accessed (exit ``1``).
         PathEscapeError / CaseMismatchError:
@@ -1144,6 +1186,17 @@ def verify_bundle_report(
             if the manifest content violates syntax, schema, version, hex, or
             coreutils line format rules (exit ``3``).
     """
+    from evidence_packager.signing import (
+        SIGNATURE_ALGORITHM_ED25519,
+        SIGNATURE_STATUS_FAILED,
+        SIGNATURE_STATUS_MISSING,
+        SIGNATURE_STATUS_VERIFIED,
+        SignatureError,
+        SignatureMissingError,
+        _verify_manifest_signature_with_bytes,
+        default_signature_path,
+    )
+
     if fmt not in SUPPORTED_MANIFEST_FORMATS:
         raise ValueError(
             f"Unsupported manifest format {fmt!r}; expected one of "
@@ -1157,10 +1210,59 @@ def verify_bundle_report(
     if not manifest_resolved.is_file():
         raise IsADirectoryError(f"Manifest path is not a regular file: {manifest_path}")
 
+    sig_display = (
+        _format_manifest_display_path(signature_path)
+        if signature_path is not None
+        else default_signature_path(manifest_path)
+    )
+    pub_display = (
+        _format_manifest_display_path(public_key_path)
+        if public_key_path is not None
+        else None
+    )
+
+    try:
+        sig_result, verified_manifest_bytes = _verify_manifest_signature_with_bytes(
+            root_resolved,
+            manifest_path,
+            public_key_path=public_key_path,
+            signature_path=signature_path,
+            require_signature=require_signature,
+        )
+    except SignatureError as exc:
+        sig_status = (
+            SIGNATURE_STATUS_MISSING
+            if isinstance(exc, SignatureMissingError)
+            else SIGNATURE_STATUS_FAILED
+        )
+        return {
+            "report_version": TAMPER_REPORT_VERSION,
+            "manifest_path": _format_manifest_display_path(manifest_path),
+            "manifest_version": (
+                MANIFEST_FORMAT_COREUTILS if fmt == MANIFEST_FORMAT_COREUTILS else None
+            ),
+            "status": "failed",
+            "total_files": 0,
+            "verified_count": 0,
+            "failed_count": 0,
+            "failures": [],
+            "signature": {
+                "status": sig_status,
+                "algorithm": SIGNATURE_ALGORITHM_ED25519,
+                "signature_path": sig_display,
+                "public_key_path": pub_display,
+                "detail": str(exc),
+            },
+        }
+
     report_manifest_version: int | str
     if fmt == MANIFEST_FORMAT_JSON:
         schema_version, _algorithm, normalization, entries = (
-            _parse_and_validate_json_manifest(manifest_resolved, wrap_io_error=False)
+            _parse_and_validate_json_manifest(
+                manifest_resolved,
+                wrap_io_error=False,
+                raw_bytes=verified_manifest_bytes,
+            )
         )
         report_manifest_version = schema_version
         # Validate all SHA-256 hex digests up front so malformed digests exit 3
@@ -1172,7 +1274,11 @@ def verify_bundle_report(
                     f"Invalid SHA-256 hex digest for {item['path']}"
                 )
     else:
-        raw_bytes = manifest_resolved.read_bytes()
+        raw_bytes = (
+            verified_manifest_bytes
+            if verified_manifest_bytes is not None
+            else manifest_resolved.read_bytes()
+        )
         entries = parse_coreutils_manifest(raw_bytes)
         normalization = NORMALIZATION_RAW
         report_manifest_version = MANIFEST_FORMAT_COREUTILS
@@ -1328,7 +1434,7 @@ def verify_bundle_report(
 
     failures.sort(key=lambda entry: (entry["path"], entry["kind"]))
 
-    return {
+    report: dict[str, Any] = {
         "report_version": TAMPER_REPORT_VERSION,
         "manifest_path": _format_manifest_display_path(manifest_path),
         "manifest_version": report_manifest_version,
@@ -1338,6 +1444,9 @@ def verify_bundle_report(
         "failed_count": len(failures),
         "failures": failures,
     }
+    if sig_result.status == SIGNATURE_STATUS_VERIFIED:
+        report["signature"] = sig_result.to_dict()
+    return report
 
 
 class _PathTreeTracker:

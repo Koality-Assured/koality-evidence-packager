@@ -229,10 +229,12 @@ Failure `kind` values:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | All entries verified (report emitted). |
+| `0` | All entries verified (and detached Ed25519 signature verified when present; report emitted). |
 | `1` | Usage or environment error (invalid CLI args, unreadable/missing manifest file outside manifest content). |
-| `2` | At least one integrity failure (tamper report still written to `--report-out` or stdout). |
+| `2` | At least one integrity failure or detached Ed25519 signature/key failure (tamper report still written to `--report-out` or stdout). |
 | `3` | Malformed manifest (JSON syntax error, schema violation, unknown `manifest_version`, invalid hex, malformed coreutils line). |
+
+When a detached Ed25519 signature is present or requested (`--signature`, `--public-key`, or `--require-signature`), the report appends a `"signature"` object (`status`, `algorithm`, `signature_path`, `public_key_path`, `detail`) and verifies the signature over exact manifest bytes **before** parsing the manifest. See [`SIGNING.md`](SIGNING.md) for key formats, signature format, trust model, and `sign` exit codes.
 
 ---
 
